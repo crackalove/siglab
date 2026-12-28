@@ -1,0 +1,101 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Windows x64 (MSVC, Release)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure CMake
+        run: cmake -S . -B build -A x64
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Unit tests (siglab_tests.exe)
+        run: .\build\Release\siglab_tests.exe
+
+      - name: Unit tests (ctest)
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: CLI smoke test
+        shell: pwsh
+        run: |
+          $exe = ".\build\Release\siglab.exe"
+          & $exe --version
+          if ($LASTEXITCODE -ne 0) { throw "siglab --version failed ($LASTEXITCODE)" }
+          & $exe --help | Select-Object -First 3
+          if ($LASTEXITCODE -ne 0) { throw "siglab --help failed ($LASTEXITCODE)" }
+          & $exe procs --filter pwsh | Select-Object -First 3
+          if ($LASTEXITCODE -ne 0) { throw "siglab procs failed ($LASTEXITCODE)" }
+
+          $dir = Join-Path $env:RUNNER_TEMP "siglab-smoke"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $v1 = New-Object byte[] 512
+          $v2 = New-Object byte[] 512
+          [byte[]]$marker = 0xDE, 0xAD, 0xBE, 0xEF, 0x11, 0x22, 0x33, 0x44
+          [Array]::Copy($marker, 0, $v1, 0x80, $marker.Length)
+          [Array]::Copy($marker, 0, $v2, 0x80, $marker.Length)
+          [IO.File]::WriteAllBytes("$dir\v1.bin", $v1)
+          [IO.File]::WriteAllBytes("$dir\v2.bin", $v2)
+
+          & $exe scan --file "$dir\v1.bin" --pattern "DE AD BE EF ?? ?? 33 44" --json "$dir\scan.json"
+          if ($LASTEXITCODE -ne 0) { throw "siglab scan --file failed ($LASTEXITCODE)" }
+          & $exe verify --pattern "DE AD BE EF ?? ?? 33 44" --file "$dir\v1.bin" --file "$dir\v2.bin"
+          if ($LASTEXITCODE -ne 0) { throw "siglab verify failed ($LASTEXITCODE)" }
+
+      - name: Package binaries
+        shell: pwsh
+        run: |
+          $version = ((& .\build\Release\siglab.exe --version) -split '\s+' | Where-Object { $_ -match '^\d+\.\d+\.\d+$' } | Select-Object -First 1)
+          if (-not $version) { throw "cannot determine version" }
+          $name = "SigLab-$version-win64"
+          $dist = "dist\$name"
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+          Copy-Item build\Release\siglab.exe, build\Release\siglab-gui.exe, build\Release\siglab_tests.exe, README.md, README.ru.md, LICENSE $dist
+          $zip = "dist\$name.zip"
+          Compress-Archive -Path "$dist\*" -DestinationPath $zip -Force
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash
+          "$hash  $name.zip" | Set-Content "dist\$name.zip.sha256" -Encoding ascii
+          Get-ChildItem dist | Select-Object Name, Length
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: siglab-win64
+          path: |
+            dist/*.zip
+            dist/*.sha256
+
+  release:
+    name: GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: siglab-win64
+          path: dist
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/*.zip
+            dist/*.sha256

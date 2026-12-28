@@ -11,6 +11,9 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 if(MSVC)
+    # Link the C/C++ runtime statically so release binaries have no VC++
+    # Redistributable dependency (the release zip is self-contained).
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
     add_compile_options(/W4 /permissive- /utf-8 /Zc:__cplusplus /EHsc)
 endif()
 

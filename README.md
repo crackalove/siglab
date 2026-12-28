@@ -1,5 +1,11 @@
 # SigLab 1.0.0
 
+[![CI](https://github.com/crackalove/siglab/actions/workflows/ci.yml/badge.svg)](https://github.com/crackalove/siglab/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/crackalove/siglab)](https://github.com/crackalove/siglab/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+[English](README.md) | [Русский](README.ru.md)
+
 SigLab is a native Windows x64 tool for finding array-of-bytes (AOB) patterns in
 processes, modules and files, generating resilient x64 signatures with automatic
 wildcards and automatic expansion, and verifying those signatures across files
@@ -24,7 +30,41 @@ libraries, no NuGet/vcpkg packages, no ImGui/Qt/Boost/Capstone/Zydis.
 
 ---
 
-## Requirements
+## Quick start (prebuilt binaries)
+
+Grab `SigLab-1.0.0-win64.zip` from the [Releases](https://github.com/crackalove/siglab/releases/latest)
+page and unpack it anywhere. The archive contains:
+
+```text
+siglab.exe          console tool
+siglab-gui.exe      Win32 GUI
+siglab_tests.exe    self-test runner
+README.md, README.ru.md, LICENSE
+```
+
+No MSVC runtime installer or other dependency is needed: the executables link
+the C/C++ runtime statically and only import standard Windows DLLs (KERNEL32,
+USER32, GDI32, COMCTL32, COMDLG32). The binaries are unsigned, so SmartScreen may show a
+"Windows protected your PC" prompt — use "More info" → "Run anyway" if you trust
+the source (or build them yourself with the commands below). A matching
+`.zip.sha256` file is published next to the archive.
+
+Try it in 30 seconds:
+
+```powershell
+.\siglab-gui.exe
+# or, from a console:
+.\siglab.exe --version
+.\siglab.exe procs --filter explorer
+.\siglab.exe scan --file C:\Windows\System32\notepad.exe --pattern "48 83 EC 28 E8 ?? ?? ?? ?? 48 83 C4 28"
+```
+
+> The test suite is included in the archive as well: `.\siglab_tests.exe`
+> should print `49 test(s): 49 passed, 0 failed, 0 check failure(s)`.
+
+---
+
+## Requirements (building from source)
 
 - Windows 10 or Windows 11, x64.
 - Visual Studio 2022 (MSVC v143 toolset, tested with 14.44.35207) with the
@@ -40,8 +80,10 @@ No other dependencies are needed to build, test or run SigLab.
 
 ```text
 CMakeLists.txt
-README.md
+README.md / README.ru.md
 LICENSE
+docs/screenshot.png
+.github/workflows/ci.yml     # Windows CI: build, tests, CLI smoke, artifact, release on tags
 include/siglab/
   pattern.hpp        # AOB pattern: parse, validate, match
   scanner.hpp        # buffer / region / process / file scanning
@@ -77,7 +119,7 @@ siglab_tests.exe
 ```
 
 Compiler options come from `CMakeLists.txt`: `/W4 /permissive- /utf-8 /Zc:__cplusplus /EHsc`,
-C++20, and `UNICODE _UNICODE _WIN32_WINNT=0x0A00 NOMINMAX`.
+C++20, static MSVC runtime (`/MT`), and `UNICODE _UNICODE _WIN32_WINNT=0x0A00 NOMINMAX`.
 
 Run the test suite:
 
@@ -120,6 +162,64 @@ incompletely scanned). Errors go to stderr with a single readable line.
 
 Hex addresses and RVAs are always printed as `0x%llX` (uppercase). JSON output
 uses uppercase `0x` strings for addresses/RVAs and JSON numbers for counts.
+
+---
+
+## Typical workflow
+
+A real scenario: a function inside a game module changes between patches, and
+you want a signature that keeps matching after the update.
+
+1. **Find the code.** Either you already know a byte pattern (for example from
+   an older build or from `scan --file old.exe --pattern "..."`), or you find
+   the module and RVA in the GUI/CLI:
+
+   ```powershell
+   siglab procs --filter game
+   siglab modules --pid 1234
+   siglab scan --pid 1234 --module game.exe --pattern "48 8B 05 ?? ?? ?? ?? 48 85 C0"
+   ```
+
+   The scan prints every hit with its absolute address, module and RVA. In the
+   GUI: select the process, optionally type part of its name into the filter,
+   select the module, type the pattern into **AOB pattern & scan results** and
+   click **Search**.
+
+2. **Generate a resilient signature at the interesting instruction.** Use the
+   match's RVA (or absolute address) and let SigLab expand instructions until
+   the pattern is unique inside the module:
+
+   ```powershell
+   siglab gen --pid 1234 --module game.exe --rva 0x13BA0 --instructions 8 --max-bytes 64 --verify --sig game_13BA0.sig --json game_13BA0.json
+   ```
+
+   RIP-relative displacements and relative `call`/`jmp`/`jcc` operands are
+   wildcarded automatically. In the GUI: switch **Generate signature** to
+   `Module RVA` (or `VA (absolute)`), enter `0x13BA0`, pick the instruction
+   count and click **Generate**. Check the printed `Unique: yes` and quality
+   line; if it says `no`, raise the instruction count or the signature size cap
+   and generate again. **Copy** puts the pattern on the clipboard; **Export
+   .sig** / **Export .json** save it to disk.
+
+3. **Verify it against other builds/processes.** A good signature matches once
+   in every version you care about and nowhere else:
+
+   ```powershell
+   siglab verify --pattern-file game_13BA0.sig --file old\game.exe --file new\game.exe --json verify.json
+   ```
+
+   Exit code `0` means every target reported `[OK]`; `2` means at least one was
+   `[BROKEN]`, `[NOT UNIQUE]`, `[INCOMPLETE]` or errored. In the GUI: click
+   **Add files...**, select `old\game.exe` and `new\game.exe`, paste or keep the
+   pattern in the **AOB pattern** box and click **Run verify**. Rows show
+   `UNIQUE`, `NOT UNIQUE`, `BROKEN`, `INCOMPLETE` or `ERROR: ...`; fix the
+   signature by adding instructions/context or a manual `--mask` if a build is
+   broken or not unique.
+
+4. **Reuse the `.sig` later** with `scan --pattern-file game.sig --pid ...` or
+   `verify --pattern-file game.sig ...`. For process scans, a `.sig` that
+   records a module selects that module automatically when `--module` is
+   omitted.
 
 ---
 
@@ -252,13 +352,17 @@ Exit code is `0` when a signature was produced (inspect `unique`), `2` on errors
 
 `score` (0..100) and `quality` are heuristic:
 
-- `+45` if unique, otherwise capped at `not_unique` (score <= 40);
-- `+` up to 25 for fixed bytes, up to 15 for fixed structural bytes (opcode /
-  ModRM), `+10` when no absolute addresses remain, `+5` for executable-memory
-  targets;
-- `-3` per wildcard byte (capped at 30), `-2` per fixed absolute-looking field
-  (capped at 15), plus a small nibble-mask bonus.
-- Bands: `excellent` >= 85, `good` >= 70, `fair` >= 50, otherwise `weak`.
+- `+45` if the signature is unique;
+- `+min(25, fixed_bytes)` and `+min(15, structural_fixed_bytes)` (fixed opcode /
+  ModRM bytes tracked during decoding);
+- `+10` when there are no wildcard bytes, otherwise `-min(30, wildcard_bytes * 3)`;
+- `+min(5, (nibble_wildcard_bytes + 1) / 2)` for nibble masks;
+- `+5` when no absolute-looking fixed fields remain, otherwise
+  `-min(15, abs_fixed_bytes * 2)`;
+- the total is clamped to 0..100; a non-unique signature gets quality
+  `not_unique` and its score is capped at 40 regardless of the raw total;
+- quality bands for unique signatures: `excellent` >= 85, `good` >= 70,
+  `fair` >= 50, otherwise `weak`.
 
 ### `siglab verify`
 
@@ -476,6 +580,9 @@ toolset v143), Windows SDK 10.0.26100.0, x64 Release:
   and all-regions scan, cancel, generate, copy, verify over files, `.sig`/`.json`
   export) via window messages and visual inspection of window captures on this
   machine; see the project report for what was not covered.
+- GitHub Actions (`.github/workflows/ci.yml`) runs the same configure/build/test
+  and CLI smoke steps on `windows-latest` for every push and pull request, and
+  attaches the zipped binaries to tagged releases (`v*`).
 
 ---
 
