@@ -1,0 +1,19 @@
+# Build output
+build/
+out/
+cmake-build-*/
+
+# Visual Studio / CMake user files
+.vs/
+*.user
+*.suo
+CMakeUserPresets.json
+CMakeLists.txt.user
+
+# Logs and temporary files
+*.log
+*.tmp
+*.pdb
+*.ilk
+*.idb
+*.obj
