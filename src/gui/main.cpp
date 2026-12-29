@@ -43,6 +43,7 @@ namespace {
 
 constexpr UINT WM_APP_PROGRESS = WM_APP + 1;
 constexpr UINT WM_APP_JOB_DONE = WM_APP + 2;
+constexpr UINT_PTR kTimerJobWatch = 1;
 
 enum : int {
     IDC_PROC_FILTER = 1001,
@@ -179,6 +180,7 @@ void set_control_font(HWND h, HFONT f) {
 class SigLabGui {
 public:
     bool create(HINSTANCE inst, int show);
+    HWND window() const noexcept { return hwnd_; }
 
 private:
     struct VerifyItem {
@@ -206,6 +208,8 @@ private:
         // results
         bool ok = false;
         bool cancelled = false;
+        uint64_t id = 0;
+        std::atomic_bool done{false};
         std::string error;
         ScanResult scan;
         Signature signature;
@@ -224,8 +228,7 @@ private:
     void move_ctl(int id, const Box& b) const;
 
     void create_controls();
-    void create_fonts();
-    void apply_fonts();
+    void refresh_fonts();
     void layout();
     void paint(HDC dc);
     void paint_panel(HDC dc, const Box& b, const wchar_t* title);
@@ -254,6 +257,7 @@ private:
     bool start_job(Job* job);
     void run_job(Job* job);
     void finish_job(Job* job);
+    void on_job_complete();
     std::function<void(uint64_t, uint64_t)> make_progress() const;
     void populate_modules();
     void populate_results(const ScanResult& scan);
@@ -285,11 +289,13 @@ private:
     std::vector<std::wstring> verify_files_;
     bool suppress_sel_ = false;
     bool busy_ = false;
+    bool closing_ = false;
     bool sig_ready_ = false;
     Signature last_sig_;
     uint32_t last_sig_pid_ = 0;
 
     Job* active_job_ = nullptr;
+    uint64_t next_job_id_ = 1;
     std::thread worker_;
     std::wstring status_text_;
     std::wstring progress_prefix_;
@@ -378,33 +384,34 @@ void SigLabGui::create_controls() {
     suppress_sel_ = false;
 }
 
-void SigLabGui::create_fonts() {
+void SigLabGui::refresh_fonts() {
     auto make_font = [this](int pt, int weight, const wchar_t* face) -> HFONT {
         return CreateFontW(-MulDiv(pt, static_cast<int>(dpi_), 72), 0, 0, 0, weight, FALSE, FALSE, FALSE,
                            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                            DEFAULT_PITCH | FF_DONTCARE, face);
     };
-    auto del = [](HFONT& f) {
-        if (f != nullptr) {
-            DeleteObject(f);
-            f = nullptr;
-        }
-    };
-    del(font_ui_);
-    del(font_bold_);
-    del(font_small_);
-    del(font_mono_);
-    del(font_title_);
-    del(font_sub_);
-    font_ui_ = make_font(9, FW_NORMAL, L"Segoe UI");
-    font_bold_ = make_font(9, FW_BOLD, L"Segoe UI");
-    font_small_ = make_font(8, FW_NORMAL, L"Segoe UI");
-    font_mono_ = make_font(9, FW_NORMAL, L"Consolas");
-    font_title_ = make_font(15, FW_BOLD, L"Segoe UI");
-    font_sub_ = make_font(9, FW_NORMAL, L"Segoe UI");
-}
+    HFONT new_ui = make_font(9, FW_NORMAL, L"Segoe UI");
+    HFONT new_bold = make_font(9, FW_BOLD, L"Segoe UI");
+    HFONT new_small = make_font(8, FW_NORMAL, L"Segoe UI");
+    HFONT new_mono = make_font(9, FW_NORMAL, L"Consolas");
+    HFONT new_title = make_font(15, FW_BOLD, L"Segoe UI");
+    HFONT new_sub = make_font(9, FW_NORMAL, L"Segoe UI");
 
-void SigLabGui::apply_fonts() {
+    // Keep the old fonts alive until every control has switched to the new set.
+    HFONT old_ui = font_ui_;
+    HFONT old_bold = font_bold_;
+    HFONT old_small = font_small_;
+    HFONT old_mono = font_mono_;
+    HFONT old_title = font_title_;
+    HFONT old_sub = font_sub_;
+
+    if (new_ui != nullptr) font_ui_ = new_ui;
+    if (new_bold != nullptr) font_bold_ = new_bold;
+    if (new_small != nullptr) font_small_ = new_small;
+    if (new_mono != nullptr) font_mono_ = new_mono;
+    if (new_title != nullptr) font_title_ = new_title;
+    if (new_sub != nullptr) font_sub_ = new_sub;
+
     const int ui_ids[] = {IDC_PROC_FILTER, IDC_REFRESH, IDC_SCOPE, IDC_SEARCH, IDC_CANCEL,
                           IDC_GEN_MODE, IDC_GEN_RUN, IDC_GEN_WILDCARD, IDC_COPY, IDC_EXPORT_SIG,
                           IDC_EXPORT_JSON, IDC_VER_ADD, IDC_VER_RUN, IDC_VER_CLEAR, IDC_PROC_LIST,
@@ -412,6 +419,16 @@ void SigLabGui::apply_fonts() {
     for (int id : ui_ids) set_control_font(ctl(id), font_ui_);
     const int mono_ids[] = {IDC_PATTERN, IDC_GEN_ADDR, IDC_GEN_INSTR, IDC_SIG_TEXT};
     for (int id : mono_ids) set_control_font(ctl(id), font_mono_);
+
+    auto del = [](HFONT f) {
+        if (f != nullptr) DeleteObject(f);
+    };
+    del(old_ui);
+    del(old_bold);
+    del(old_small);
+    del(old_mono);
+    del(old_title);
+    del(old_sub);
 }
 
 void SigLabGui::layout() {
@@ -576,7 +593,7 @@ void SigLabGui::refresh_processes() {
 
 void SigLabGui::rebuild_proc_list(bool activate) {
     HWND lv = ctl(IDC_PROC_LIST);
-    const std::wstring filter = ascii_lower(trim_w(get_text_w(ctl(IDC_PROC_FILTER))));
+    const std::wstring filter = lower_wide(trim_w(get_text_w(ctl(IDC_PROC_FILTER))));
     suppress_sel_ = true;
     ListView_DeleteAllItems(lv);
     int selectedRow = -1;
@@ -585,7 +602,8 @@ void SigLabGui::rebuild_proc_list(bool activate) {
         const ProcessInfo& p = processes_[i];
         const std::wstring pidText = std::to_wstring(p.pid);
         if (!filter.empty()) {
-            const std::wstring hay = ascii_lower(p.name) + L" " + pidText;
+            const std::wstring hay =
+                lower_wide(p.name + L" " + pidText + L" " + p.path);
             if (hay.find(filter) == std::wstring::npos) continue;
         }
         const int row = lv_add_row(lv, pidText, static_cast<LPARAM>(i));
@@ -599,7 +617,15 @@ void SigLabGui::rebuild_proc_list(bool activate) {
         ListView_EnsureVisible(lv, selectedRow, FALSE);
     }
     suppress_sel_ = false;
-    if (!activate) return;
+    if (!activate) {
+        set_status(L"Showing " + std::to_wstring(shown) + L" of " +
+                   std::to_wstring(processes_.size()) + L" process(es)" +
+                   (selected_pid_ != 0 && selectedRow < 0
+                        ? L"; PID " + std::to_wstring(selected_pid_) +
+                              L" stays selected but is hidden by the filter"
+                        : L""));
+        return;
+    }
     if (selectedRow >= 0) {
         activate_process(lv_selected_index(lv));
     } else if (selected_pid_ != 0) {
@@ -704,8 +730,18 @@ void SigLabGui::paint(HDC dc) {
     if (w <= 0 || h <= 0) return;
 
     HDC mem = CreateCompatibleDC(dc);
+    if (mem == nullptr) return;
     HBITMAP bmp = CreateCompatibleBitmap(dc, w, h);
+    if (bmp == nullptr) {
+        DeleteDC(mem);
+        return;
+    }
     HGDIOBJ old_bmp = SelectObject(mem, bmp);
+    if (old_bmp == nullptr || old_bmp == HGDI_ERROR) {
+        DeleteObject(bmp);
+        DeleteDC(mem);
+        return;
+    }
     RECT full{0, 0, w, h};
     FillRect(mem, &full, hbr_bg_);
 
@@ -768,7 +804,9 @@ void SigLabGui::paint(HDC dc) {
 
 void SigLabGui::handle_command(int id, int code) {
     if (id == IDC_PROC_FILTER) {
-        if (code == EN_CHANGE) rebuild_proc_list(true);
+        // Only rebuild the list; do not reopen the selected process and
+        // re-enumerate its modules on every keystroke.
+        if (code == EN_CHANGE) rebuild_proc_list(false);
         return;
     }
     if (code != BN_CLICKED) return;
@@ -903,9 +941,11 @@ void SigLabGui::on_copy() {
     const std::wstring text = u8w(last_sig_.pattern);
     if (!OpenClipboard(hwnd_)) {
         alert(L"Cannot open the clipboard.", MB_ICONERROR);
+        set_status(L"Copy to clipboard failed.");
         return;
     }
     EmptyClipboard();
+    bool copied = false;
     const SIZE_T bytes = (text.size() + 1) * sizeof(wchar_t);
     HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
     if (mem != nullptr) {
@@ -913,12 +953,21 @@ void SigLabGui::on_copy() {
         if (dst != nullptr) {
             std::memcpy(dst, text.c_str(), bytes);
             GlobalUnlock(mem);
-            if (SetClipboardData(CF_UNICODETEXT, mem) == nullptr) GlobalFree(mem);
+            if (SetClipboardData(CF_UNICODETEXT, mem) != nullptr) {
+                copied = true;
+            } else {
+                GlobalFree(mem);
+            }
         } else {
             GlobalFree(mem);
         }
     }
     CloseClipboard();
+    if (!copied) {
+        alert(L"Cannot copy the pattern to the clipboard.", MB_ICONERROR);
+        set_status(L"Copy to clipboard failed.");
+        return;
+    }
     set_status(L"Pattern copied to clipboard (" + std::to_wstring(text.size()) + L" chars).");
 }
 
@@ -935,7 +984,13 @@ bool SigLabGui::save_dialog(const wchar_t* filter, const wchar_t* def_ext,
     ofn.nMaxFile = static_cast<DWORD>(buf.size());
     ofn.lpstrDefExt = def_ext;
     ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_EXPLORER;
-    if (!GetSaveFileNameW(&ofn)) return false;
+    if (!GetSaveFileNameW(&ofn)) {
+        const DWORD err = CommDlgExtendedError();
+        if (err != 0) {
+            alert(L"Save dialog failed (error " + std::to_wstring(err) + L").", MB_ICONERROR);
+        }
+        return false;
+    }
     out = buf.data();
     return true;
 }
@@ -949,7 +1004,13 @@ bool SigLabGui::open_files_dialog(std::vector<std::wstring>& out) const {
     ofn.lpstrFile = buf.data();
     ofn.nMaxFile = static_cast<DWORD>(buf.size());
     ofn.Flags = OFN_ALLOWMULTISELECT | OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
-    if (!GetOpenFileNameW(&ofn)) return false;
+    if (!GetOpenFileNameW(&ofn)) {
+        const DWORD err = CommDlgExtendedError();
+        if (err != 0) {
+            alert(L"Open dialog failed (error " + std::to_wstring(err) + L").", MB_ICONERROR);
+        }
+        return false;
+    }
     const wchar_t* p = buf.data();
     const std::wstring dir = p;
     p += dir.size() + 1;
@@ -1010,6 +1071,7 @@ void SigLabGui::on_export_json() {
     report.pattern = sig.pattern;
     report.unique = sig.unique;
     report.total_matches = sig.match_count;
+    report.truncated = sig.match_count > sig.matches.size();
     report.complete = sig.complete;
     report.matches = sig.matches;
     report.warnings = sig.warnings;
@@ -1222,6 +1284,10 @@ void SigLabGui::run_job(Job* job) {
     case Job::Kind::Verify: {
         const size_t total = job->files.size();
         for (size_t i = 0; i < total; ++i) {
+            if (job->cancel.load(std::memory_order_relaxed)) {
+                job->cancelled = true;
+                break;
+            }
             ScanOptions opt;
             opt.max_results = 100;
             opt.cancel = &job->cancel;
@@ -1229,12 +1295,17 @@ void SigLabGui::run_job(Job* job) {
             item.file = job->files[i];
             item.scan = scan_file(item.file, job->pattern, opt);
             item.ok = item.scan.error.empty();
+            if (!item.ok) item.scan.complete = false;
             if (item.scan.cancelled) job->cancelled = true;
             job->verify.push_back(std::move(item));
             const int pct = total ? static_cast<int>(((i + 1) * 100) / total) : 100;
             PostMessageW(hwnd_, WM_APP_PROGRESS, static_cast<WPARAM>(pct), 0);
+            if (job->cancel.load(std::memory_order_relaxed)) {
+                job->cancelled = true;
+                break;
+            }
         }
-        job->ok = true;
+        job->ok = !job->cancelled;
         return;
     }
     }
@@ -1247,19 +1318,65 @@ bool SigLabGui::start_job(Job* job) {
         return false;
     }
     active_job_ = job;
+    job->id = next_job_id_++;
+    closing_ = false;
     set_busy(true);
     set_status(progress_prefix_ + L" 0%");
     if (HWND pb = ctl(IDC_PROGRESS)) {
         SendMessageW(pb, PBM_SETPOS, 0, 0);
         ShowWindow(pb, SW_SHOW);
     }
-    worker_ = std::thread([this, job]() {
-        run_job(job);
-        if (IsWindow(hwnd_)) {
-            PostMessageW(hwnd_, WM_APP_JOB_DONE, 0, reinterpret_cast<LPARAM>(job));
-        }
-    });
+    SetTimer(hwnd_, kTimerJobWatch, 50, nullptr);
+    try {
+        worker_ = std::thread([this, job, job_id = job->id]() {
+            try {
+                run_job(job);
+            } catch (const std::exception& e) {
+                job->ok = false;
+                job->error = std::string("unexpected exception: ") + e.what();
+            } catch (...) {
+                job->ok = false;
+                job->error = "unexpected unknown exception";
+            }
+            job->done.store(true, std::memory_order_release);
+            // The UI also polls `done` via a timer, so a failed post cannot
+            // leave the window permanently busy.
+            PostMessageW(hwnd_, WM_APP_JOB_DONE, 0, static_cast<LPARAM>(job_id));
+        });
+    } catch (const std::exception& e) {
+        KillTimer(hwnd_, kTimerJobWatch);
+        active_job_ = nullptr;
+        set_busy(false);
+        delete job;
+        const std::wstring msg = L"Failed to start worker thread: " + u8w(e.what());
+        set_status(msg);
+        alert(msg, MB_ICONERROR);
+        return false;
+    } catch (...) {
+        KillTimer(hwnd_, kTimerJobWatch);
+        active_job_ = nullptr;
+        set_busy(false);
+        delete job;
+        set_status(L"Failed to start worker thread.");
+        alert(L"Failed to start worker thread.", MB_ICONERROR);
+        return false;
+    }
     return true;
+}
+
+void SigLabGui::on_job_complete() {
+    if (worker_.joinable()) worker_.join();
+    KillTimer(hwnd_, kTimerJobWatch);
+    Job* job = active_job_;
+    active_job_ = nullptr;
+    if (job == nullptr) return;
+    if (closing_) {
+        delete job;
+        DestroyWindow(hwnd_);
+        return;
+    }
+    finish_job(job);
+    delete job;
 }
 
 void SigLabGui::finish_job(Job* job) {
@@ -1323,7 +1440,8 @@ void SigLabGui::finish_job(Job* job) {
             else if (it.scan.total_matches == 0) ++broken;
             else ++notUnique;
         }
-        std::wstring st = L"Verify: " + std::to_wstring(job->verify.size()) + L" file(s): OK " +
+        std::wstring st = L"Verify" + std::wstring(job->cancelled ? L" (cancelled)" : L"") +
+                          L": " + std::to_wstring(job->verify.size()) + L" file(s): OK " +
                           std::to_wstring(unique) + L", broken " + std::to_wstring(broken) +
                           L", not unique " + std::to_wstring(notUnique) + L", incomplete " +
                           std::to_wstring(incomplete) + L", errors " + std::to_wstring(errors);
@@ -1353,9 +1471,6 @@ LRESULT SigLabGui::handle(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         hbr_panel_ = CreateSolidBrush(RGB(255, 255, 255));
         hbr_input_ = CreateSolidBrush(RGB(255, 255, 255));
         hbr_header_ = CreateSolidBrush(RGB(22, 30, 42));
-        create_fonts();
-        apply_fonts();
-        layout();
         update_action_states();
         status_text_ = L"Loading processes...";
         refresh_processes();
@@ -1366,8 +1481,7 @@ LRESULT SigLabGui::handle(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_DPICHANGED: {
         dpi_ = HIWORD(wp);
-        create_fonts();
-        apply_fonts();
+        refresh_fonts();
         const RECT* sug = reinterpret_cast<const RECT*>(lp);
         SetWindowPos(hwnd, nullptr, sug->left, sug->top, sug->right - sug->left,
                      sug->bottom - sug->top, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -1376,12 +1490,31 @@ LRESULT SigLabGui::handle(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_GETMINMAXINFO: {
         auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
-        RECT r{0, 0, sx(1140), sy(700)};
+        int min_w = sx(760);
+        int min_h = sy(560);
+        HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (mon != nullptr && GetMonitorInfoW(mon, &mi)) {
+            const int work_w = mi.rcWork.right - mi.rcWork.left;
+            const int work_h = mi.rcWork.bottom - mi.rcWork.top;
+            if (work_w > 0) min_w = std::min(min_w, work_w);
+            if (work_h > 0) min_h = std::min(min_h, work_h);
+        }
+        RECT r{0, 0, min_w, min_h};
         const DWORD style = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_STYLE));
         const DWORD ex = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_EXSTYLE));
         AdjustWindowRectEx(&r, style, FALSE, ex);
-        mmi->ptMinTrackSize.x = r.right - r.left;
-        mmi->ptMinTrackSize.y = r.bottom - r.top;
+        int min_track_w = r.right - r.left;
+        int min_track_h = r.bottom - r.top;
+        if (mon != nullptr && GetMonitorInfoW(mon, &mi)) {
+            const int work_w = mi.rcWork.right - mi.rcWork.left;
+            const int work_h = mi.rcWork.bottom - mi.rcWork.top;
+            if (work_w > 0) min_track_w = std::min(min_track_w, work_w);
+            if (work_h > 0) min_track_h = std::min(min_track_h, work_h);
+        }
+        mmi->ptMinTrackSize.x = min_track_w;
+        mmi->ptMinTrackSize.y = min_track_h;
         return 0;
     }
     case WM_ERASEBKGND:
@@ -1405,6 +1538,14 @@ LRESULT SigLabGui::handle(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SetTextColor(dc, RGB(20, 28, 40));
         return reinterpret_cast<LRESULT>(hbr_input_);
     }
+    case WM_TIMER:
+        if (wp == kTimerJobWatch) {
+            if (active_job_ != nullptr && active_job_->done.load(std::memory_order_acquire)) {
+                on_job_complete();
+            }
+            return 0;
+        }
+        break;
     case WM_COMMAND:
         handle_command(LOWORD(wp), HIWORD(wp));
         return 0;
@@ -1417,37 +1558,37 @@ LRESULT SigLabGui::handle(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (HWND pb = ctl(IDC_PROGRESS)) {
                 SendMessageW(pb, PBM_SETPOS, static_cast<WPARAM>(pct), 0);
             }
-            set_status(progress_prefix_ + L" " + std::to_wstring(pct) + L"%");
+            const bool cancelling =
+                (active_job_ != nullptr && active_job_->cancel.load(std::memory_order_relaxed)) ||
+                closing_;
+            if (cancelling) {
+                set_status(L"Cancelling... " + std::to_wstring(pct) + L"%");
+            } else {
+                set_status(progress_prefix_ + L" " + std::to_wstring(pct) + L"%");
+            }
         }
         return 0;
     }
-    case WM_APP_JOB_DONE: {
-        Job* job = reinterpret_cast<Job*>(lp);
-        if (worker_.joinable()) worker_.join();
-        if (job != active_job_) {
-            delete job;
+    case WM_APP_JOB_DONE:
+        if (active_job_ != nullptr && lp != 0 &&
+            active_job_->id == static_cast<uint64_t>(lp)) {
+            on_job_complete();
+        }
+        return 0;
+    case WM_CLOSE: {
+        if (closing_) return 0;
+        if (active_job_ != nullptr) {
+            closing_ = true;
+            active_job_->cancel.store(true);
+            set_status(L"Cancelling... closing when the current job stops.");
             return 0;
         }
-        active_job_ = nullptr;
-        finish_job(job);
-        delete job;
-        return 0;
-    }
-    case WM_CLOSE: {
-        if (active_job_ != nullptr) active_job_->cancel.store(true);
         if (worker_.joinable()) worker_.join();
-        if (active_job_ != nullptr) {
-            delete active_job_;
-            active_job_ = nullptr;
-        }
-        // Drop the completion notification the worker may have posted before it exited.
-        MSG stale{};
-        while (PeekMessageW(&stale, hwnd_, WM_APP_JOB_DONE, WM_APP_JOB_DONE, PM_REMOVE)) {
-        }
-        DestroyWindow(hwnd);
+        DestroyWindow(hwnd_);
         return 0;
     }
     case WM_DESTROY: {
+        KillTimer(hwnd_, kTimerJobWatch);
         auto del_font = [](HFONT& f) {
             if (f != nullptr) {
                 DeleteObject(f);
@@ -1481,8 +1622,9 @@ LRESULT SigLabGui::handle(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 bool SigLabGui::create(HINSTANCE inst, int show) {
     inst_ = inst;
-    const UINT sysDpi = GetDpiForSystem();
-    dpi_ = sysDpi != 0 ? sysDpi : 96;
+    // DPI is resolved from the actual monitor after the window is created; use
+    // the neutral 96 DPI value for the pre-creation sizing calculations.
+    dpi_ = 96;
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -1497,11 +1639,31 @@ bool SigLabGui::create(HINSTANCE inst, int show) {
     const DWORD style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_CLIPSIBLINGS;
     RECT r{0, 0, sx(1280), sy(820)};
     AdjustWindowRectEx(&r, style, FALSE, 0);
-    hwnd_ = CreateWindowExW(0, wc.lpszClassName,
-                            L"SigLab 1.0.0 - AOB Scanner & Signature Generator", style,
+    const std::wstring title = std::wstring(L"SigLab ") + u8w(kSigLabVersion) +
+                               L" - AOB Scanner & Signature Generator";
+    hwnd_ = CreateWindowExW(0, wc.lpszClassName, title.c_str(), style,
                             CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, nullptr,
                             nullptr, inst, this);
     if (hwnd_ == nullptr) return false;
+    const UINT monitor_dpi = GetDpiForWindow(hwnd_);
+    if (monitor_dpi != 0) dpi_ = monitor_dpi;
+    refresh_fonts();
+    layout();
+    // Resize for the actual monitor DPI, but stay within the work area.
+    RECT target{0, 0, sx(1280), sy(820)};
+    AdjustWindowRectEx(&target, style, FALSE, 0);
+    int win_w = target.right - target.left;
+    int win_h = target.bottom - target.top;
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (GetMonitorInfoW(MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST), &mi)) {
+        const int work_w = mi.rcWork.right - mi.rcWork.left;
+        const int work_h = mi.rcWork.bottom - mi.rcWork.top;
+        if (work_w > 0) win_w = std::min(win_w, work_w);
+        if (work_h > 0) win_h = std::min(win_h, work_h);
+    }
+    SetWindowPos(hwnd_, nullptr, 0, 0, win_w, win_h,
+                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
     ShowWindow(hwnd_, show);
     UpdateWindow(hwnd_);
     return true;
@@ -1523,6 +1685,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR, int show) {
     }
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (IsDialogMessageW(app.window(), &msg)) continue;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }

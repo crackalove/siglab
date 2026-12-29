@@ -9,6 +9,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <vector>
 
@@ -95,6 +96,11 @@ std::wstring ascii_lower(std::wstring_view text) {
     return out;
 }
 
+std::wstring lower_wide(std::wstring text) {
+    if (!text.empty()) CharLowerBuffW(text.data(), static_cast<DWORD>(text.size()));
+    return text;
+}
+
 bool ascii_iequals(std::string_view a, std::string_view b) {
     if (a.size() != b.size()) return false;
     for (size_t i = 0; i < a.size(); ++i) {
@@ -139,6 +145,73 @@ std::string strip_utf8_bom(std::string_view text) {
     return std::string(text);
 }
 
+namespace {
+
+// Returns the length of a valid UTF-8 sequence starting at `text[i]`, or 0 if
+// the sequence is invalid (overlong, surrogate, out of range or truncated).
+size_t utf8_valid_sequence(std::string_view text, size_t i) {
+    const unsigned char c = static_cast<unsigned char>(text[i]);
+    const size_t n = text.size();
+    auto cont = [&](size_t at) {
+        return at < n && (static_cast<unsigned char>(text[at]) & 0xC0) == 0x80;
+    };
+    if (c < 0x80) return 1;
+    if (c >= 0xC2 && c <= 0xDF) return cont(i + 1) ? 2 : 0;
+    if (c == 0xE0) {
+        if (i + 2 >= n) return 0;
+        const unsigned char c1 = static_cast<unsigned char>(text[i + 1]);
+        return c1 >= 0xA0 && c1 <= 0xBF && cont(i + 2) ? 3 : 0;
+    }
+    if ((c >= 0xE1 && c <= 0xEC) || (c >= 0xEE && c <= 0xEF)) {
+        return i + 2 < n && cont(i + 1) && cont(i + 2) ? 3 : 0;
+    }
+    if (c == 0xED) {
+        if (i + 2 >= n) return 0;
+        const unsigned char c1 = static_cast<unsigned char>(text[i + 1]);
+        return c1 >= 0x80 && c1 <= 0x9F && cont(i + 2) ? 3 : 0;
+    }
+    if (c == 0xF0) {
+        if (i + 3 >= n) return 0;
+        const unsigned char c1 = static_cast<unsigned char>(text[i + 1]);
+        return c1 >= 0x90 && c1 <= 0xBF && cont(i + 2) && cont(i + 3) ? 4 : 0;
+    }
+    if (c >= 0xF1 && c <= 0xF3) {
+        return i + 3 < n && cont(i + 1) && cont(i + 2) && cont(i + 3) ? 4 : 0;
+    }
+    if (c == 0xF4) {
+        if (i + 3 >= n) return 0;
+        const unsigned char c1 = static_cast<unsigned char>(text[i + 1]);
+        return c1 >= 0x80 && c1 <= 0x8F && cont(i + 2) && cont(i + 3) ? 4 : 0;
+    }
+    return 0;
+}
+
+bool valid_utf16_surrogates(std::wstring_view text) {
+    for (size_t i = 0; i < text.size(); ++i) {
+        const wchar_t c = text[i];
+        if (c >= 0xD800 && c <= 0xDBFF) {
+            if (i + 1 >= text.size()) return false;
+            const wchar_t lo = text[i + 1];
+            if (lo < 0xDC00 || lo > 0xDFFF) return false;
+            ++i;
+        } else if (c >= 0xDC00 && c <= 0xDFFF) {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+bool is_valid_utf8(std::string_view text) {
+    for (size_t i = 0; i < text.size();) {
+        const size_t len = utf8_valid_sequence(text, i);
+        if (len == 0) return false;
+        i += len;
+    }
+    return true;
+}
+
 std::string win32_error_message(unsigned long code) {
     wchar_t* buffer = nullptr;
     const DWORD flags = FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM |
@@ -172,10 +245,12 @@ std::string format_win32_error(unsigned long code) {
 
 namespace {
 
-bool read_all_handle(HANDLE file, uint64_t size, std::string& out, std::string& error) {
+bool read_all_handle(HANDLE file, uint64_t size, std::string& out, std::string& error,
+                     bool& short_read) {
     out.clear();
-    if (size > (64ull << 20)) {
-        error = "file is too large for a text read (> 64 MiB)";
+    short_read = false;
+    if (size > (16ull << 20)) {
+        error = "file is too large for a text read (> 16 MiB)";
         return false;
     }
     out.resize(static_cast<size_t>(size));
@@ -188,7 +263,10 @@ bool read_all_handle(HANDLE file, uint64_t size, std::string& out, std::string& 
             error = "ReadFile failed: " + format_win32_error(err);
             return false;
         }
-        if (got == 0) break;
+        if (got == 0) {
+            short_read = true;
+            break;
+        }
         offset += got;
     }
     out.resize(offset);
@@ -220,15 +298,25 @@ bool read_text_file(const std::wstring& path, std::string& out, std::string& err
         return false;
     }
     std::string raw;
-    const bool ok = read_all_handle(file, static_cast<uint64_t>(size.QuadPart), raw, error);
+    bool short_read = false;
+    const bool ok = read_all_handle(file, static_cast<uint64_t>(size.QuadPart), raw, error,
+                                    short_read);
     CloseHandle(file);
     if (!ok) {
         error = "'" + wide_to_utf8(path) + "': " + error;
         return false;
     }
+    if (short_read) {
+        error = "'" + wide_to_utf8(path) + "': file changed while reading (short read)";
+        return false;
+    }
     // Accept UTF-16LE text as a convenience for hand-written pattern files.
     if (raw.size() >= 2 && static_cast<unsigned char>(raw[0]) == 0xFF &&
         static_cast<unsigned char>(raw[1]) == 0xFE) {
+        if (((raw.size() - 2) % 2) != 0) {
+            error = "'" + wide_to_utf8(path) + "': invalid UTF-16LE text (odd byte length)";
+            return false;
+        }
         std::wstring wide;
         wide.reserve((raw.size() - 2) / 2);
         for (size_t i = 2; i + 1 < raw.size(); i += 2) {
@@ -237,39 +325,84 @@ bool read_text_file(const std::wstring& path, std::string& out, std::string& err
                 (static_cast<unsigned char>(raw[i + 1]) << 8));
             wide.push_back(ch);
         }
+        if (!valid_utf16_surrogates(wide)) {
+            error = "'" + wide_to_utf8(path) + "': invalid UTF-16LE text (bad surrogate pair)";
+            return false;
+        }
         out = wide_to_utf8(wide);
         return true;
     }
     out = strip_utf8_bom(raw);
+    if (!is_valid_utf8(out)) {
+        out.clear();
+        error = "'" + wide_to_utf8(path) + "': text is not valid UTF-8";
+        return false;
+    }
     return true;
 }
 
 bool write_text_file(const std::wstring& path, std::string_view data, std::string& error) {
     error.clear();
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
-                              FILE_ATTRIBUTE_NORMAL, nullptr);
+    // Write to a sibling temporary file and atomically replace the target on
+    // success, so a failed write never destroys an existing output file.
+    static std::atomic<uint64_t> temp_counter{0};
+    HANDLE file = INVALID_HANDLE_VALUE;
+    std::wstring temp_path;
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        temp_path = path + L".tmp." + std::to_wstring(GetCurrentProcessId()) + L"." +
+                    std::to_wstring(temp_counter.fetch_add(1, std::memory_order_relaxed));
+        file = CreateFileW(temp_path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file != INVALID_HANDLE_VALUE) break;
+        const DWORD err = GetLastError();
+        if (err != ERROR_FILE_EXISTS && err != ERROR_ALREADY_EXISTS) {
+            error = "cannot create '" + wide_to_utf8(path) + "': " + format_win32_error(err);
+            return false;
+        }
+    }
     if (file == INVALID_HANDLE_VALUE) {
-        error = "cannot create '" + wide_to_utf8(path) + "': " + format_win32_error(GetLastError());
+        error = "cannot create '" + wide_to_utf8(path) + "': unable to allocate a temporary file";
         return false;
     }
+    auto cleanup = [&]() {
+        if (file != INVALID_HANDLE_VALUE) {
+            CloseHandle(file);
+            file = INVALID_HANDLE_VALUE;
+        }
+        DeleteFileW(temp_path.c_str());
+    };
     size_t offset = 0;
     while (offset < data.size()) {
         const DWORD want = static_cast<DWORD>(std::min<size_t>(data.size() - offset, 1u << 20));
         DWORD written = 0;
         if (!WriteFile(file, data.data() + offset, want, &written, nullptr)) {
             const DWORD err = GetLastError();
-            CloseHandle(file);
+            cleanup();
             error = "cannot write '" + wide_to_utf8(path) + "': " + format_win32_error(err);
             return false;
         }
         offset += written;
         if (written == 0) {
-            CloseHandle(file);
+            cleanup();
             error = "cannot write '" + wide_to_utf8(path) + "': zero bytes written";
             return false;
         }
     }
+    if (!FlushFileBuffers(file)) {
+        const DWORD err = GetLastError();
+        cleanup();
+        error = "cannot flush '" + wide_to_utf8(path) + "': " + format_win32_error(err);
+        return false;
+    }
     CloseHandle(file);
+    file = INVALID_HANDLE_VALUE;
+    if (!MoveFileExW(temp_path.c_str(), path.c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        const DWORD err = GetLastError();
+        DeleteFileW(temp_path.c_str());
+        error = "cannot replace '" + wide_to_utf8(path) + "': " + format_win32_error(err);
+        return false;
+    }
     return true;
 }
 
@@ -277,22 +410,36 @@ std::string json_escape(std::string_view text) {
     std::string out;
     out.reserve(text.size() + 8);
     static constexpr char kHex[] = "0123456789abcdef";
-    for (unsigned char c : text) {
+    for (size_t i = 0; i < text.size();) {
+        const unsigned char c = static_cast<unsigned char>(text[i]);
         switch (c) {
-        case '"': out += "\\\""; break;
-        case '\\': out += "\\\\"; break;
-        case '\b': out += "\\b"; break;
-        case '\f': out += "\\f"; break;
-        case '\n': out += "\\n"; break;
-        case '\r': out += "\\r"; break;
-        case '\t': out += "\\t"; break;
+        case '"': out += "\\\""; ++i; break;
+        case '\\': out += "\\\\"; ++i; break;
+        case '\b': out += "\\b"; ++i; break;
+        case '\f': out += "\\f"; ++i; break;
+        case '\n': out += "\\n"; ++i; break;
+        case '\r': out += "\\r"; ++i; break;
+        case '\t': out += "\\t"; ++i; break;
         default:
             if (c < 0x20) {
                 out += "\\u00";
                 out.push_back(kHex[(c >> 4) & 0xF]);
                 out.push_back(kHex[c & 0xF]);
-            } else {
+                ++i;
+            } else if (c < 0x80) {
                 out.push_back(static_cast<char>(c));
+                ++i;
+            } else {
+                const size_t len = utf8_valid_sequence(text, i);
+                if (len == 0) {
+                    // Keep JSON output valid UTF-8 even if the source contained
+                    // stray bytes (for example from an external tool).
+                    out += "\\ufffd";
+                    ++i;
+                } else {
+                    out.append(text.data() + i, len);
+                    i += len;
+                }
             }
             break;
         }

@@ -151,6 +151,16 @@ BufferOutcome scan_buffer_into(const uint8_t* data, size_t n, uint64_t base_addr
     return res;
 }
 
+struct ScopedFileHandle {
+    HANDLE handle = INVALID_HANDLE_VALUE;
+    ScopedFileHandle() = default;
+    ~ScopedFileHandle() {
+        if (handle != INVALID_HANDLE_VALUE && handle != nullptr) CloseHandle(handle);
+    }
+    ScopedFileHandle(const ScopedFileHandle&) = delete;
+    ScopedFileHandle& operator=(const ScopedFileHandle&) = delete;
+};
+
 ScanResult finalize_result(ScanResult result) {
     result.truncated = result.total_matches > result.matches.size();
     result.unique = result.complete && !result.cancelled && result.error.empty() &&
@@ -194,7 +204,15 @@ void ChunkScanner::feed(uint64_t address, const uint8_t* data, size_t size) {
     const BufferOutcome outcome = scan_buffer_into(search_data, search_size, combined_base,
                                                    pattern_, max_results_, matches_, cancel_);
     total_matches_ += outcome.count;
-    bytes_scanned_ += size;
+    if (outcome.cancelled) {
+        // `outcome.scanned` is relative to the combined tail+new buffer; count
+        // only the new bytes actually visited before cancellation.
+        const size_t consumed =
+            outcome.scanned > tail_len ? std::min<size_t>(size, outcome.scanned - tail_len) : 0;
+        bytes_scanned_ += consumed;
+    } else {
+        bytes_scanned_ += size;
+    }
 
     if (outcome.cancelled) {
         cancelled_ = true;
@@ -219,17 +237,10 @@ void ChunkScanner::feed(uint64_t address, const uint8_t* data, size_t size) {
 }
 
 ScanResult ChunkScanner::finish() {
-    if (finished_) {
-        ScanResult again;
-        again.total_matches = total_matches_;
-        again.bytes_scanned = bytes_scanned_;
-        again.complete = complete_;
-        again.cancelled = cancelled_;
-        return finalize_result(std::move(again));
-    }
     finished_ = true;
+    // Copy instead of moving so repeated finish() calls return the same result.
     ScanResult result;
-    result.matches = std::move(matches_);
+    result.matches = matches_;
     result.total_matches = total_matches_;
     result.bytes_scanned = bytes_scanned_;
     result.complete = complete_;
@@ -260,11 +271,12 @@ ScanResult scan_file(const std::wstring& path, const Pattern& pattern,
                      const ScanOptions& options) {
     ScanResult result;
     const std::string path_utf8 = wide_to_utf8(path);
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ,
+    ScopedFileHandle file;
+    file.handle = CreateFileW(path.c_str(), GENERIC_READ,
                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
                               nullptr);
-    if (file == INVALID_HANDLE_VALUE) {
+    if (file.handle == INVALID_HANDLE_VALUE) {
         result.complete = false;
         result.error = "cannot open file '" + path_utf8 + "': " + format_win32_error(GetLastError());
         result.unique = false;
@@ -272,15 +284,15 @@ ScanResult scan_file(const std::wstring& path, const Pattern& pattern,
     }
 
     LARGE_INTEGER file_size{};
-    if (!GetFileSizeEx(file, &file_size)) {
+    if (!GetFileSizeEx(file.handle, &file_size)) {
         const DWORD err = GetLastError();
-        CloseHandle(file);
         result.complete = false;
         result.error = "cannot get size of file '" + path_utf8 + "': " + format_win32_error(err);
         result.unique = false;
         return result;
     }
-    const uint64_t total_size = static_cast<uint64_t>(file_size.QuadPart);
+    const uint64_t total_size =
+        file_size.QuadPart > 0 ? static_cast<uint64_t>(file_size.QuadPart) : 0;
     const size_t chunk_size = options.chunk_size == 0 ? kDefaultChunkSize : options.chunk_size;
 
     ChunkScanner scanner(pattern, options);
@@ -288,40 +300,65 @@ ScanResult scan_file(const std::wstring& path, const Pattern& pattern,
     std::vector<std::string> extra_warnings;
     uint64_t offset = 0;
     bool read_failed = false;
+    bool short_read = false;
+    std::string fatal_error;
     while (offset < total_size) {
         if (scanner.cancelled()) break;
         if (options.cancel != nullptr && options.cancel->load(std::memory_order_relaxed)) {
             break;
         }
-        const DWORD want = static_cast<DWORD>(
-            std::min<uint64_t>(chunk_size, total_size - offset));
+        const size_t want_size = static_cast<size_t>(std::min<uint64_t>(
+            {static_cast<uint64_t>(chunk_size), total_size - offset,
+             static_cast<uint64_t>(std::numeric_limits<DWORD>::max())}));
+        const DWORD want = static_cast<DWORD>(want_size);
+        if (want == 0) break;
         DWORD got = 0;
-        if (!ReadFile(file, buffer.data(), want, &got, nullptr)) {
+        if (!ReadFile(file.handle, buffer.data(), want, &got, nullptr)) {
             const DWORD err = GetLastError();
-            extra_warnings.push_back("file read failed at offset " + format_hex(offset) + ": " +
-                                     format_win32_error(err));
+            fatal_error = "file read failed at offset " + format_hex(offset) + ": " +
+                          format_win32_error(err);
             read_failed = true;
             break;
         }
-        if (got == 0) break;
-        // If file size changed underneath us, GetFileSizeEx was only a hint.
-        scanner.feed(offset, buffer.data(), got);
-        offset += got;
+        if (got == 0) {
+            if (offset < total_size) {
+                short_read = true;
+                extra_warnings.push_back("file ended early at offset " + format_hex(offset) +
+                                         " (expected " + std::to_string(total_size) +
+                                         " bytes, got " + std::to_string(offset) + ")");
+            }
+            break;
+        }
+        const size_t usable = std::min<size_t>(got, want);
+        scanner.feed(offset, buffer.data(), usable);
+        offset += usable;
         if (options.progress) options.progress(std::min(offset, total_size), total_size);
-        if (got < want) break;
+        if (usable < want) {
+            if (offset < total_size) {
+                short_read = true;
+                extra_warnings.push_back("short read at offset " + format_hex(offset) +
+                                         " (expected " + std::to_string(total_size) +
+                                         " bytes, got " + std::to_string(offset) + ")");
+            }
+            break;
+        }
     }
-    CloseHandle(file);
 
     result = scanner.finish();
-    result.bytes_scanned = offset;
     result.warnings.insert(result.warnings.begin(), extra_warnings.begin(), extra_warnings.end());
-    if (read_failed) result.complete = false;
+    if (read_failed || short_read) result.complete = false;
+    if (read_failed) result.error = std::move(fatal_error);
     // A cancelled scan is complete=false already via ChunkScanner. If the
     // cancel flag was raised between reads, mark it too.
     if (options.cancel != nullptr && options.cancel->load(std::memory_order_relaxed) &&
         offset < total_size) {
         result.cancelled = true;
         result.complete = false;
+    } else if (offset < total_size && !read_failed && !short_read && !result.cancelled) {
+        // Defensive: never report complete for a partially read file.
+        result.complete = false;
+        result.warnings.push_back("file scan ended at offset " + format_hex(offset) + " of " +
+                                  std::to_string(total_size) + " bytes");
     }
     for (ScanMatch& match : result.matches) {
         match.has_file_offset = true;

@@ -224,13 +224,18 @@ SL_TEST(x64_immediates_and_absolute_candidates) {
     SL_EQ(int(i.abs_imm_offset), 1);
     SL_EQ(int(i.abs_imm_size), 4);
 
-    i = dec({0x48, 0xB8, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11});
+    i = dec({0x48, 0xB8, 0x88, 0x77, 0x66, 0x55, 0xF6, 0x7F, 0x00, 0x00});
     SL_CHECK(i.status == X64DecodeStatus::Ok);
     SL_EQ(int(i.length), 10);
     SL_TRUE(i.abs_imm_candidate);
     SL_EQ(int(i.imm_offset), 2);
     SL_EQ(int(i.imm_size), 8);
     SL_EQ(int(i.abs_imm_size), 8);
+
+    // A small 64-bit immediate does not look like a pointer.
+    i = dec({0x48, 0xB8, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00});
+    SL_CHECK(i.status == X64DecodeStatus::Ok);
+    SL_FALSE(i.abs_imm_candidate);
 
     i = dec({0x66, 0xB8, 0x34, 0x12});
     SL_CHECK(i.status == X64DecodeStatus::Ok);
@@ -256,13 +261,21 @@ SL_TEST(x64_immediates_and_absolute_candidates) {
     SL_EQ(int(i.length), 6);
     SL_EQ(int(i.abs_imm_size), 4);
 
-    // C7 /0 imm32 (REX.W still imm32)
+    // C7 /0 imm32 (REX.W still imm32). A tiny immediate is not an address.
     i = dec({0x48, 0xC7, 0x44, 0x24, 0x08, 0x01, 0x00, 0x00, 0x00});
     SL_CHECK(i.status == X64DecodeStatus::Ok);
     SL_EQ(int(i.length), 9);
-    SL_TRUE(i.abs_imm_candidate);
+    SL_FALSE(i.abs_imm_candidate);
     SL_EQ(int(i.imm_offset), 5);
     SL_EQ(int(i.imm_size), 4);
+
+    // C7 with an address-like imm32 is still an absolute candidate.
+    i = dec({0x48, 0xC7, 0x44, 0x24, 0x08, 0x00, 0x10, 0x40, 0x00});
+    SL_CHECK(i.status == X64DecodeStatus::Ok);
+    SL_EQ(int(i.length), 9);
+    SL_TRUE(i.abs_imm_candidate);
+    SL_EQ(int(i.abs_imm_offset), 5);
+    SL_EQ(int(i.abs_imm_size), 4);
 
     // enter imm16, imm8
     i = dec({0xC8, 0x10, 0x00, 0x00});
@@ -367,6 +380,16 @@ SL_TEST(x64_errors_are_honest) {
     SL_CHECK(i.status == X64DecodeStatus::Unsupported);
     i = dec({0x0F, 0x04});
     SL_CHECK(i.status == X64DecodeStatus::InvalidOpcode);
+    // Reserved 0F 38 / 0F 3A opcodes are rejected instead of being guessed.
+    i = dec({0x0F, 0x38, 0x0C, 0xC0});
+    SL_CHECK(i.status == X64DecodeStatus::Unsupported);
+    SL_CHECK(i.error.find("0F 38") != std::string::npos);
+    i = dec({0x0F, 0x3A, 0x01, 0xC0, 0x00});
+    SL_CHECK(i.status == X64DecodeStatus::Unsupported);
+    SL_CHECK(i.error.find("0F 3A") != std::string::npos);
+    // Known legacy entries in both maps still decode with the right lengths.
+    expect_ok({0x66, 0x0F, 0x38, 0x10, 0xC1}, 5);       // pblendvb
+    expect_ok({0x66, 0x0F, 0x3A, 0x14, 0xC1, 0x00}, 6); // pextrb
     i = dec({0xFE, 0xD0});
     SL_CHECK(i.status == X64DecodeStatus::InvalidOpcode);
     i = dec({0xFF, 0xF8});

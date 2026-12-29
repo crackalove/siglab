@@ -78,6 +78,7 @@ struct JsonReport {
     std::string pattern;
     bool unique = false;
     uint64_t total_matches = 0;
+    bool truncated = false;
     bool complete = true;
     std::vector<ScanMatch> matches;
     std::vector<std::string> warnings;

@@ -461,6 +461,10 @@ bool generate_process_signature(const Process& process, const std::vector<Module
         error = "process handle is not open";
         return false;
     }
+    if (options.all_regions && !module_scope.empty()) {
+        error = "--all-regions cannot be combined with an explicit module scope";
+        return false;
+    }
     if (target_address < options.context_bytes) {
         error = "--context (" + std::to_string(options.context_bytes) +
                 ") exceeds target address " + format_hex(target_address);
@@ -484,7 +488,7 @@ bool generate_process_signature(const Process& process, const std::vector<Module
                     "' base; reduce --context";
             return false;
         }
-    } else {
+    } else if (!options.all_regions) {
         const ModuleInfo* containing = find_containing_module(modules, target_address);
         if (containing != nullptr && pattern_start >= containing->base) {
             scope_mod = containing;

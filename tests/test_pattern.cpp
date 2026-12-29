@@ -76,8 +76,41 @@ SL_TEST(pattern_parse_invalid_inputs) {
 
     auto odd = parse_pattern("48 8B 488");
     SL_FALSE(odd.ok);
-    SL_EQ(odd.position, size_t{6});
+    SL_EQ(odd.position, size_t{8});
     SL_CHECK(odd.error.find("odd") != std::string::npos);
+}
+
+SL_TEST(pattern_question_tokens_respect_byte_limit) {
+    std::string max_questions;
+    for (size_t i = 0; i < 4096; ++i) {
+        if (i != 0) max_questions.push_back(' ');
+        max_questions.push_back('?');
+    }
+    auto ok = parse_pattern(max_questions);
+    SL_CHECK_MSG(ok.ok, ok.error);
+    SL_EQ(ok.pattern.size(), size_t{4096});
+
+    // Canonical form must round-trip at the limit.
+    const std::string canonical = ok.pattern.to_string();
+    auto again = parse_pattern(canonical);
+    SL_CHECK_MSG(again.ok, again.error);
+    SL_EQ(again.pattern.size(), size_t{4096});
+
+    std::string too_many = max_questions + " ?";
+    auto bad = parse_pattern(too_many);
+    SL_FALSE(bad.ok);
+    SL_CHECK(bad.error.find("too long") != std::string::npos);
+
+    // A mix of hex bytes and '?' must share the same limit.
+    std::string mixed;
+    for (size_t i = 0; i < 4096; ++i) {
+        if (i != 0) mixed.push_back(' ');
+        mixed += "AA";
+    }
+    SL_CHECK(parse_pattern(mixed).ok);
+    auto over = parse_pattern(mixed + " ?");
+    SL_FALSE(over.ok);
+    SL_CHECK(over.error.find("too long") != std::string::npos);
 }
 
 SL_TEST(pattern_match_and_masks) {

@@ -25,7 +25,7 @@ struct PatternByte {
 class Pattern {
 public:
     Pattern() = default;
-    explicit Pattern(std::vector<PatternByte> bytes) : bytes_(std::move(bytes)) {}
+    explicit Pattern(std::vector<PatternByte> bytes);
 
     bool empty() const noexcept { return bytes_.empty(); }
     size_t size() const noexcept { return bytes_.size(); }
@@ -45,10 +45,19 @@ public:
     size_t exact_count() const noexcept;
     size_t nibble_count() const noexcept;
 
-    bool operator==(const Pattern&) const = default;
+    bool operator==(const Pattern& other) const noexcept { return bytes_ == other.bytes_; }
 
 private:
+    struct FixedCheck {
+        size_t offset = 0;
+        uint8_t mask = 0;
+        uint8_t value = 0;
+    };
+
     std::vector<PatternByte> bytes_;
+    // Non-wildcard bytes only, checked in matches_at() so wildcard-heavy
+    // patterns do not scan wildcard positions on every candidate.
+    std::vector<FixedCheck> fixed_;
 };
 
 struct PatternParseResult {

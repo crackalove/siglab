@@ -1,6 +1,7 @@
 #include "test_framework.hpp"
 
 #include "siglab/sig_file.hpp"
+#include "siglab/string_util.hpp"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -19,12 +20,28 @@ using namespace siglab;
 namespace {
 
 std::wstring temp_path(const wchar_t* suffix) {
-    wchar_t dir[MAX_PATH]{};
-    const DWORD n = GetTempPathW(MAX_PATH, dir);
-    std::wstring base = n != 0 ? std::wstring(dir, n) : std::wstring(L".");
+    const DWORD needed = GetTempPathW(0, nullptr);
+    std::wstring base;
+    if (needed > 1) {
+        base.resize(static_cast<size_t>(needed) + 1, L'\0');
+        const DWORD n = GetTempPathW(static_cast<DWORD>(base.size()), base.data());
+        base.resize(n);
+    }
+    if (base.empty()) base = L".";
     if (!base.empty() && base.back() != L'\\') base.push_back(L'\\');
     base += L"siglab_test_" + std::to_wstring(GetCurrentProcessId()) + L"_" + suffix;
     return base;
+}
+
+bool write_raw_file(const std::wstring& path, std::string_view bytes) {
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    const BOOL ok = WriteFile(file, bytes.data(), static_cast<DWORD>(bytes.size()), &written,
+                              nullptr);
+    CloseHandle(file);
+    return ok && written == bytes.size();
 }
 
 bool contains(const std::string& hay, const std::string& needle) {
@@ -117,6 +134,52 @@ SL_TEST(sigfile_parse_errors) {
     SL_FALSE(parse_sig("SigLabSig v1\npattern=90\ncomment=bad\\xescape\n", s, error));
     SL_CHECK(contains(error, "line 3"));
     SL_CHECK(contains(error, "escape"));
+
+    SL_FALSE(parse_sig("SigLabSig v1\npattern=90\npattern=91\n", s, error));
+    SL_CHECK(contains(error, "line 3"));
+    SL_CHECK(contains(error, "duplicate"));
+
+    // Header comparison is exact; surrounding whitespace is not accepted.
+    SL_FALSE(parse_sig(" SigLabSig v1\npattern=90\n", s, error));
+    SL_CHECK(contains(error, "header"));
+
+    // Pattern parse errors report the field's line number.
+    SL_FALSE(parse_sig("SigLabSig v1\nname=x\npattern=4G\n", s, error));
+    SL_CHECK(contains(error, "line 3"));
+    SL_CHECK(contains(error, "position"));
+}
+
+SL_TEST(sigfile_encoding_validation) {
+    SigFile s;
+    std::string error;
+    const std::wstring utf8_path = temp_path(L"bad_utf8.sig");
+    const std::string bad_utf8 = "SigLabSig v1\nname=\xFF\xFE\npattern=90\n";
+    SL_TRUE(write_raw_file(utf8_path, bad_utf8));
+    SL_FALSE(read_sig_file(utf8_path, s, error));
+    SL_CHECK(contains(error, "UTF-8"));
+    DeleteFileW(utf8_path.c_str());
+
+    const std::wstring odd16_path = temp_path(L"odd16.sig");
+    std::string odd16 = "\xFF\xFE";
+    const std::string body = "SigLabSig v1\npattern=90\n";
+    for (char c : body) {
+        odd16.push_back(c);
+        odd16.push_back('\0');
+    }
+    odd16.push_back('X'); // odd byte length
+    SL_TRUE(write_raw_file(odd16_path, odd16));
+    SL_FALSE(read_sig_file(odd16_path, s, error));
+    SL_CHECK(contains(error, "UTF-16LE"));
+    DeleteFileW(odd16_path.c_str());
+
+    const std::wstring bad_surrogate_path = temp_path(L"bad_surrogate.sig");
+    std::string bad_sur = "\xFF\xFE";
+    bad_sur.push_back('\x00');
+    bad_sur.push_back('\xD8'); // lone high surrogate
+    SL_TRUE(write_raw_file(bad_surrogate_path, bad_sur));
+    SL_FALSE(read_sig_file(bad_surrogate_path, s, error));
+    SL_CHECK(contains(error, "UTF-16LE"));
+    DeleteFileW(bad_surrogate_path.c_str());
 }
 
 SL_TEST(sigfile_disk_round_trip_and_missing_file) {
@@ -185,12 +248,13 @@ SL_TEST(json_validation_accepts_reports_and_rejects_broken_json) {
     error.clear();
     SL_CHECK_MSG(validate_json(json, error), error);
     SL_CHECK(contains(json, "\"tool\": \"SigLab\""));
-    SL_CHECK(contains(json, "\"version\": \"1.0.0\""));
+    SL_CHECK(contains(json, std::string("\"version\": \"") + kSigLabVersion + "\""));
     SL_CHECK(contains(json, "\"type\": \"module\""));
     SL_CHECK(contains(json, "\"pid\": 1234"));
     SL_CHECK(contains(json, "\"pattern\": \"48 8B 05 ?? ?? ?? ?? 48 85 C0\""));
     SL_CHECK(contains(json, "\"unique\": true"));
     SL_CHECK(contains(json, "\"total_matches\": 1"));
+    SL_CHECK(contains(json, "\"truncated\": false"));
     SL_CHECK(contains(json, "\"address\": \"0x7FF600012345\""));
     SL_CHECK(contains(json, "\"rva\": \"0x12345\""));
     SL_CHECK(contains(json, "\"module_size\": 2097152"));
@@ -293,6 +357,34 @@ SL_TEST(json_report_with_signature_and_verify_results) {
     SL_CHECK(contains(vjson, "\"file_offset\": \"0x200\""));
     SL_CHECK(contains(vjson, "\"file\": \"v2.exe\""));
     SL_CHECK(contains(vjson, "\"unique\": false"));
+    SL_CHECK(contains(vjson, "\"status\": \"ok\""));
+    SL_CHECK(contains(vjson, "\"status\": \"broken\""));
+    SL_CHECK(contains(vjson, "\"truncated\": false"));
+
+    // Failed target: ok=false, status=error, complete=false in JSON.
+    JsonVerifyResult bad;
+    bad.target_type = "file";
+    bad.description = "file missing.exe";
+    bad.file = "missing.exe";
+    bad.pattern = "DE AD BE EF";
+    bad.ok = false;
+    bad.error = "cannot open";
+    bad.scan.complete = false;
+    verify.results.push_back(bad);
+    const std::string bad_json = serialize_json_report(verify);
+    SL_CHECK_MSG(validate_json(bad_json, error), error);
+    SL_CHECK(contains(bad_json, "\"status\": \"error\""));
+    SL_CHECK(contains(bad_json, "\"ok\": false"));
+
+    // Invalid UTF-8 in a warning is replaced with \ufffd so JSON stays valid.
+    JsonReport enc;
+    enc.target_type = "file";
+    enc.target_description = "file x";
+    enc.complete = true;
+    enc.warnings.push_back(std::string("bad \xFF\xFE bytes"));
+    const std::string enc_json = serialize_json_report(enc);
+    SL_CHECK_MSG(validate_json(enc_json, error), error);
+    SL_CHECK(contains(enc_json, "\\ufffd"));
 }
 
 SL_TEST(json_report_extras_and_disk_write) {
@@ -331,4 +423,22 @@ SL_TEST(json_report_extras_and_disk_write) {
     const std::wstring bad = temp_path(L"no_such_dir\\report.json");
     SL_FALSE(write_json_report(bad, report, error));
     SL_CHECK(contains(error, "cannot create"));
+
+    // A failed replacement must leave the previous file intact.
+    const std::wstring keep = temp_path(L"atomic.json");
+    SL_CHECK_MSG(write_json_report(keep, report, error), error);
+    std::string before;
+    SL_CHECK_MSG(read_text_file(keep, before, error), error);
+    HANDLE lock = CreateFileW(keep.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+    SL_TRUE(lock != INVALID_HANDLE_VALUE);
+    JsonReport other = report;
+    other.target_description = "changed";
+    const bool replaced_while_locked = write_json_report(keep, other, error);
+    if (lock != INVALID_HANDLE_VALUE) CloseHandle(lock);
+    std::string after;
+    SL_CHECK_MSG(read_text_file(keep, after, error), error);
+    SL_FALSE(replaced_while_locked);
+    SL_EQ(after, before);
+    DeleteFileW(keep.c_str());
 }

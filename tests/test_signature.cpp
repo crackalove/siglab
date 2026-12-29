@@ -302,10 +302,10 @@ SL_TEST(signature_manual_mask_parser) {
 
 SL_TEST(signature_wildcard_abs_toggle) {
     std::vector<uint8_t> whole(0x50, 0xCC);
-    const std::vector<uint8_t> code_a = {0x48, 0xB8, 0x88, 0x77, 0x66, 0x55, 0x44,
-                                         0x33, 0x22, 0x11, 0xC3};
-    const std::vector<uint8_t> code_b = {0x48, 0xB8, 0x01, 0x02, 0x03, 0x04, 0x05,
-                                         0x06, 0x07, 0x08, 0xC3};
+    const std::vector<uint8_t> code_a = {0x48, 0xB8, 0x88, 0x77, 0x66, 0x55, 0xF6,
+                                         0x7F, 0x00, 0x00, 0xC3};
+    const std::vector<uint8_t> code_b = {0x48, 0xB8, 0x44, 0x33, 0x22, 0x11, 0xF6,
+                                         0x7F, 0x00, 0x00, 0xC3};
     std::copy(code_a.begin(), code_a.end(), whole.begin() + 0x10);
     std::copy(code_b.begin(), code_b.end(), whole.begin() + 0x30);
     const uint64_t base = 0x140000000ull;
@@ -318,7 +318,7 @@ SL_TEST(signature_wildcard_abs_toggle) {
     SL_CHECK_MSG(fixed.ok, fixed.error);
     SL_TRUE(fixed.signature.unique);
     SL_EQ(fixed.signature.pattern,
-          std::string("48 B8 88 77 66 55 44 33 22 11"));
+          std::string("48 B8 88 77 66 55 F6 7F 00 00"));
     SL_EQ(fixed.signature.wildcard_count, size_t{0});
     SL_EQ(fixed.signature.abs_fixed_bytes, size_t{8});
     SL_TRUE(has_warning_containing(fixed.signature.warnings, "wildcard-abs"));
@@ -338,6 +338,21 @@ SL_TEST(signature_wildcard_abs_toggle) {
     SL_EQ(wild.signature.matches[1].address, base + 0x30);
     SL_EQ(wild.signature.quality, std::string("not_unique"));
     SL_TRUE(has_warning_containing(wild.signature.warnings, "Recommendation:"));
+}
+
+SL_TEST(signature_wildcard_abs_skips_small_immediates) {
+    std::vector<uint8_t> whole(0x30, 0xCC);
+    const std::vector<uint8_t> code = {0xB8, 0x05, 0x00, 0x00, 0x00, 0xC3}; // mov eax, 5; ret
+    std::copy(code.begin(), code.end(), whole.begin() + 0x10);
+    SignatureOptions opts;
+    opts.instructions = 1;
+    opts.max_bytes = 5;
+    opts.wildcard_abs = true;
+    SignatureBuildResult r = gen_in_buffer(whole, 0x10, opts, 0x140000000ull);
+    SL_CHECK_MSG(r.ok, r.error);
+    SL_EQ(r.signature.pattern, std::string("B8 05 00 00 00"));
+    SL_EQ(r.signature.wildcard_count, size_t{0});
+    SL_TRUE(r.signature.unique);
 }
 
 SL_TEST(signature_context_bytes_before_target) {

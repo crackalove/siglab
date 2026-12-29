@@ -36,6 +36,10 @@ struct SignatureOptions {
     size_t max_bytes = 64; // hard upper bound: 128 bytes
     size_t context_bytes = 0;
     bool wildcard_abs = false;
+    // Force uniqueness scanning over all readable regions instead of the module
+    // containing the target address. Cannot be combined with an explicit module
+    // scope (module_scope passed to generate_process_signature).
+    bool all_regions = false;
     std::vector<ManualMask> manual_masks;
     ScanOptions scan; // used by process generation (max_results, chunk_size, cancel, progress)
     std::string name;
@@ -99,8 +103,10 @@ SignatureBuildResult generate_signature(std::span<const uint8_t> window, uint64_
 
 // Reads memory from an opened process, picks the scope module (explicit name,
 // containing module, or all readable regions) and generates a signature.
-// If module_scope is empty, the module containing target_address is used when
-// possible; otherwise all readable regions are scanned for uniqueness.
+// If options.all_regions is true, all readable regions are scanned; it cannot be
+// combined with a non-empty module_scope. Otherwise, if module_scope is empty,
+// the module containing target_address is used when possible; otherwise all
+// readable regions are scanned for uniqueness.
 bool generate_process_signature(const Process& process, const std::vector<ModuleInfo>& modules,
                                 uint64_t target_address, const std::wstring& module_scope,
                                 const SignatureOptions& options, Signature& out, std::string& error,

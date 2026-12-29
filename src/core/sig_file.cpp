@@ -46,21 +46,6 @@ bool sig_unescape(std::string_view text, std::string& out) {
     return true;
 }
 
-std::vector<std::string> split_lines(std::string_view text) {
-    std::vector<std::string> lines;
-    size_t start = 0;
-    while (start <= text.size()) {
-        size_t end = text.find('\n', start);
-        if (end == std::string_view::npos) end = text.size();
-        std::string line(text.substr(start, end - start));
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        lines.push_back(std::move(line));
-        if (end == text.size()) break;
-        start = end + 1;
-    }
-    return lines;
-}
-
 std::string json_string(std::string_view text) {
     return "\"" + json_escape(text) + "\"";
 }
@@ -178,10 +163,23 @@ void append_signature(std::string& out, const Signature& sig, size_t level) {
     out += pad + "}";
 }
 
+// Mirrors the CLI/GUI status classification. JSON `ok` is true only for an
+// unambiguous [OK] target (unique, complete, no fatal error).
+std::string verify_status_text(const JsonVerifyResult& item) {
+    if (!item.ok) return "error";
+    const ScanResult& scan = item.scan;
+    if (scan.unique) return "ok";
+    if (scan.cancelled) return "cancelled";
+    if (!scan.complete) return scan.total_matches == 0 ? "broken_incomplete" : "incomplete";
+    if (scan.total_matches == 0) return "broken";
+    return "not_unique";
+}
+
 std::string make_verify_result_json(const JsonVerifyResult& item, size_t level) {
     std::string out;
     const std::string pad = indent(level);
     const std::string ip = indent(level + 1);
+    const std::string status = verify_status_text(item);
     out += pad + "{\n";
     out += ip + "\"target\": {\n";
     out += ip + "  \"type\": " + json_string(item.target_type) + ",\n";
@@ -191,10 +189,12 @@ std::string make_verify_result_json(const JsonVerifyResult& item, size_t level) 
     if (!item.file.empty()) out += ",\n" + ip + "  \"file\": " + json_string(item.file);
     out += "\n" + ip + "},\n";
     out += ip + "\"pattern\": " + json_string(item.pattern) + ",\n";
-    out += ip + "\"ok\": " + json_bool(item.ok) + ",\n";
+    out += ip + "\"ok\": " + json_bool(status == "ok") + ",\n";
+    out += ip + "\"status\": " + json_string(status) + ",\n";
     if (!item.error.empty()) out += ip + "\"error\": " + json_string(item.error) + ",\n";
     out += ip + "\"unique\": " + json_bool(item.scan.unique) + ",\n";
-    out += ip + "\"complete\": " + json_bool(item.scan.complete) + ",\n";
+    out += ip + "\"complete\": " + json_bool(item.ok && item.scan.complete) + ",\n";
+    out += ip + "\"truncated\": " + json_bool(item.scan.truncated) + ",\n";
     out += ip + "\"total_matches\": " + json_u64(item.scan.total_matches) + ",\n";
     out += ip + "\"matches\": ";
     append_matches_array(out, item.scan.matches, level + 1);
@@ -395,27 +395,36 @@ bool parse_sig(std::string_view text, SigFile& out, std::string& error) {
     out = SigFile{};
     error.clear();
     const std::string body = strip_utf8_bom(text);
-    const std::vector<std::string> lines = split_lines(body);
 
     bool have_header = false;
     bool have_pattern = false;
     bool have_name = false;
     std::string raw_pattern;
     std::map<std::string, std::string> seen;
+    size_t pattern_line_no = 0;
     size_t line_no = 0;
-    for (const std::string& raw_line : lines) {
+    size_t start = 0;
+    while (start <= body.size()) {
+        size_t end = body.find('\n', start);
+        if (end == std::string::npos) end = body.size();
+        std::string_view raw_line(body.data() + start, end - start);
+        if (!raw_line.empty() && raw_line.back() == '\r') raw_line.remove_suffix(1);
+        start = end == body.size() ? body.size() + 1 : end + 1;
         ++line_no;
-        const std::string line = trim_ascii(raw_line);
-        if (line.empty()) continue;
+        const std::string trimmed = trim_ascii(raw_line);
+        if (trimmed.empty()) continue;
         if (!have_header) {
-            if (line != "SigLabSig v1") {
+            // The header line itself must match exactly; surrounding whitespace
+            // is not accepted.
+            if (raw_line != "SigLabSig v1") {
                 error = "line " + std::to_string(line_no) +
-                        ": expected 'SigLabSig v1' header, got '" + line + "'";
+                        ": expected 'SigLabSig v1' header, got '" + trimmed + "'";
                 return false;
             }
             have_header = true;
             continue;
         }
+        const std::string line = trimmed;
         if (line[0] == '#') continue; // optional free-form comment line
         const size_t eq = line.find('=');
         if (eq == std::string::npos) {
@@ -433,15 +442,20 @@ bool parse_sig(std::string_view text, SigFile& out, std::string& error) {
             error = "line " + std::to_string(line_no) + ": unknown field '" + key + "'";
             return false;
         }
+        if (seen.find(key) != seen.end()) {
+            error = "line " + std::to_string(line_no) + ": duplicate field '" + key + "'";
+            return false;
+        }
         std::string value;
         if (!sig_unescape(raw_value, value)) {
             error = "line " + std::to_string(line_no) + ": invalid escape sequence in '" + key + "'";
             return false;
         }
-        seen[key] = value;
+        seen.emplace(key, value);
         if (key == "pattern") {
             raw_pattern = value;
             have_pattern = true;
+            pattern_line_no = line_no;
         } else if (key == "name") {
             out.name = value.empty() ? "unnamed" : value;
             have_name = true;
@@ -499,7 +513,8 @@ bool parse_sig(std::string_view text, SigFile& out, std::string& error) {
     }
     PatternParseResult parsed = parse_pattern(raw_pattern);
     if (!parsed.ok) {
-        error = "invalid 'pattern' field: " + parsed.error;
+        error = "line " + std::to_string(pattern_line_no) + ": invalid 'pattern' field: " +
+                parsed.error;
         return false;
     }
     out.pattern = parsed.pattern.to_string();
@@ -531,6 +546,7 @@ std::string serialize_json_report(const JsonReport& report) {
     out += "  \"pattern\": " + (report.has_pattern ? json_string(report.pattern) : "null") + ",\n";
     out += "  \"unique\": " + json_bool(report.unique) + ",\n";
     out += "  \"total_matches\": " + json_u64(report.total_matches) + ",\n";
+    out += "  \"truncated\": " + json_bool(report.truncated) + ",\n";
     out += "  \"complete\": " + json_bool(report.complete) + ",\n";
     out += "  \"matches\": ";
     append_matches_array(out, report.matches, 1);

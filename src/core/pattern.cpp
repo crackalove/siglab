@@ -1,5 +1,6 @@
 #include "siglab/pattern.hpp"
 
+#include <algorithm>
 #include <cctype>
 
 namespace siglab {
@@ -19,6 +20,16 @@ bool is_space(char c) {
     return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v';
 }
 
+// Converts a byte offset into a 0-based UTF-8 character offset.
+size_t utf8_char_offset(std::string_view text, size_t byte_pos) {
+    byte_pos = std::min(byte_pos, text.size());
+    size_t chars = 0;
+    for (size_t i = 0; i < byte_pos; ++i) {
+        if ((static_cast<unsigned char>(text[i]) & 0xC0) != 0x80) ++chars;
+    }
+    return chars;
+}
+
 std::string make_error(size_t token, size_t pos, const std::string& message) {
     return "position " + std::to_string(pos) + " (token " + std::to_string(token + 1) + "): " +
            message;
@@ -30,6 +41,15 @@ char nibble_char(uint8_t nibble) {
 }
 
 } // namespace
+
+Pattern::Pattern(std::vector<PatternByte> bytes) : bytes_(std::move(bytes)) {
+    fixed_.reserve(bytes_.size());
+    for (size_t i = 0; i < bytes_.size(); ++i) {
+        if (bytes_[i].mask != 0) {
+            fixed_.push_back(FixedCheck{i, bytes_[i].mask, bytes_[i].value});
+        }
+    }
+}
 
 PatternParseResult parse_pattern(std::string_view text) {
     PatternParseResult result;
@@ -44,23 +64,35 @@ PatternParseResult parse_pattern(std::string_view text) {
         while (i < text.size() && !is_space(text[i])) ++i;
         const std::string_view raw = text.substr(token_start, i - token_start);
 
+        auto fail_at = [&](size_t byte_pos, std::string message) -> PatternParseResult {
+            result.position = utf8_char_offset(text, byte_pos);
+            result.error = make_error(token, result.position, message);
+            return result;
+        };
+        auto push_byte = [&](PatternByte pb) -> bool {
+            if (bytes.size() >= kMaxPatternBytes) {
+                result.position = utf8_char_offset(text, token_start);
+                result.error = make_error(token, result.position,
+                                          "pattern is too long (maximum " +
+                                              std::to_string(kMaxPatternBytes) + " bytes)");
+                return false;
+            }
+            bytes.push_back(pb);
+            return true;
+        };
+
         if (raw == "?") {
-            bytes.push_back(PatternByte{0, 0});
+            if (!push_byte(PatternByte{0, 0})) return result;
             ++token;
             continue;
         }
         if (raw.size() == 1 && hex_value(raw[0]) >= 0) {
-            result.position = token_start;
-            result.error = make_error(token, token_start,
-                                      "incomplete byte '" + std::string(raw) +
-                                          "' (a byte needs two nibbles or '?')");
-            return result;
+            return fail_at(token_start, "incomplete byte '" + std::string(raw) +
+                                            "' (a byte needs two nibbles or '?')");
         }
         if ((raw.size() % 2) != 0) {
-            result.position = token_start;
-            result.error = make_error(token, token_start,
-                                      "odd number of nibbles in token '" + std::string(raw) + "'");
-            return result;
+            return fail_at(token_start + raw.size() - 1,
+                           "odd number of nibbles in token '" + std::string(raw) + "'");
         }
         for (size_t k = 0; k < raw.size(); k += 2) {
             const char hi = raw[k];
@@ -68,18 +100,14 @@ PatternParseResult parse_pattern(std::string_view text) {
             const int hv = hi == '?' ? 0 : hex_value(hi);
             const int lv = lo == '?' ? 0 : hex_value(lo);
             if (hv < 0) {
-                result.position = token_start + k;
-                result.error = make_error(token, result.position,
-                                          std::string("invalid hex digit '") + hi +
-                                              "' in token '" + std::string(raw) + "'");
-                return result;
+                return fail_at(token_start + k,
+                               std::string("invalid hex digit '") + hi + "' in token '" +
+                                   std::string(raw) + "'");
             }
             if (lv < 0) {
-                result.position = token_start + k + 1;
-                result.error = make_error(token, result.position,
-                                          std::string("invalid hex digit '") + lo +
-                                              "' in token '" + std::string(raw) + "'");
-                return result;
+                return fail_at(token_start + k + 1,
+                               std::string("invalid hex digit '") + lo + "' in token '" +
+                                   std::string(raw) + "'");
             }
             PatternByte pb{};
             if (hi != '?') {
@@ -90,14 +118,7 @@ PatternParseResult parse_pattern(std::string_view text) {
                 pb.mask = static_cast<uint8_t>(pb.mask | 0x0F);
                 pb.value = static_cast<uint8_t>(pb.value | lv);
             }
-            bytes.push_back(pb);
-            if (bytes.size() > kMaxPatternBytes) {
-                result.position = token_start;
-                result.error = make_error(token, token_start,
-                                          "pattern is too long (maximum " +
-                                              std::to_string(kMaxPatternBytes) + " bytes)");
-                return result;
-            }
+            if (!push_byte(pb)) return result;
         }
         ++token;
     }
@@ -135,8 +156,8 @@ bool Pattern::matches_at(const uint8_t* data, size_t size, size_t offset) const 
         return false;
     }
     const uint8_t* p = data + offset;
-    for (size_t i = 0; i < bytes_.size(); ++i) {
-        if ((p[i] & bytes_[i].mask) != bytes_[i].value) return false;
+    for (const FixedCheck& check : fixed_) {
+        if ((p[check.offset] & check.mask) != check.value) return false;
     }
     return true;
 }

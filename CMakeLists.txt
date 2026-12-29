@@ -5,6 +5,9 @@ project(SigLab VERSION 1.0.0 LANGUAGES CXX)
 if(NOT WIN32)
     message(FATAL_ERROR "SigLab targets Windows 10/11 x64 only")
 endif()
+if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+    message(FATAL_ERROR "SigLab requires a 64-bit (x64) toolchain; configure with -A x64")
+endif()
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -31,7 +34,8 @@ add_library(siglab_core STATIC
     src/core/sig_file.cpp
 )
 target_include_directories(siglab_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_compile_definitions(siglab_core PUBLIC UNICODE _UNICODE _WIN32_WINNT=0x0A00 NOMINMAX)
+target_compile_definitions(siglab_core PUBLIC UNICODE _UNICODE _WIN32_WINNT=0x0A00 NOMINMAX
+    SIGLAB_VERSION_STRING="${PROJECT_VERSION}")
 target_link_libraries(siglab_core PUBLIC psapi kernel32 advapi32 user32 gdi32)
 
 # ---------------------------------------------------------------------------
@@ -55,12 +59,10 @@ add_executable(siglab_tests
 target_link_libraries(siglab_tests PRIVATE siglab_core)
 
 # ---------------------------------------------------------------------------
-# siglab-gui: Win32 + GDI front-end (added when the GUI source is present)
+# siglab-gui: Win32 + GDI front-end
 # ---------------------------------------------------------------------------
-if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/gui/main.cpp)
-    add_executable(siglab-gui WIN32 src/gui/main.cpp)
-    target_link_libraries(siglab-gui PRIVATE siglab_core comdlg32 comctl32)
-endif()
+add_executable(siglab-gui WIN32 src/gui/main.cpp)
+target_link_libraries(siglab-gui PRIVATE siglab_core comdlg32 comctl32)
 
 enable_testing()
 add_test(NAME siglab_tests COMMAND siglab_tests)

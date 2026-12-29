@@ -21,9 +21,14 @@ using namespace siglab;
 namespace {
 
 std::wstring temp_file_path(const wchar_t* suffix) {
-    wchar_t dir[MAX_PATH]{};
-    const DWORD n = GetTempPathW(MAX_PATH, dir);
-    std::wstring base = n != 0 ? std::wstring(dir, n) : std::wstring(L".");
+    const DWORD needed = GetTempPathW(0, nullptr);
+    std::wstring base;
+    if (needed > 1) {
+        base.resize(static_cast<size_t>(needed) + 1, L'\0');
+        const DWORD n = GetTempPathW(static_cast<DWORD>(base.size()), base.data());
+        base.resize(n);
+    }
+    if (base.empty()) base = L".";
     if (!base.empty() && base.back() != L'\\') base.push_back(L'\\');
     base += L"siglab_test_" + std::to_wstring(GetCurrentProcessId()) + L"_" + suffix;
     return base;
@@ -230,15 +235,41 @@ SL_TEST(scanner_cancellation) {
 
     cancel.store(false);
     ChunkScanner scanner(pat, opt);
-    scanner.feed(0x1000, buf.data(), 4); // finds matches at 0x1000 and 0x1002
+    scanner.feed(0x1040, buf.data(), 4); // finds matches at 0x1040 and 0x1042
     cancel.store(true);
-    scanner.feed(0x1004, buf.data() + 4, 2);
+    scanner.feed(0x1044, buf.data() + 4, 2);
     ScanResult cr = scanner.finish();
     SL_TRUE(cr.cancelled);
     SL_FALSE(cr.complete);
     SL_FALSE(cr.unique);
     SL_EQ(cr.total_matches, uint64_t{2});
     SL_EQ(cr.matches.size(), size_t{2});
+    // The cancelled chunk contributed nothing; only the first 4 bytes count.
+    SL_EQ(cr.bytes_scanned, uint64_t{4});
+
+    // Repeated finish() must return the same result.
+    ScanResult again = scanner.finish();
+    SL_EQ(again.total_matches, cr.total_matches);
+    SL_EQ(again.matches.size(), cr.matches.size());
+    SL_EQ(again.bytes_scanned, cr.bytes_scanned);
+    SL_EQ(again.cancelled, cr.cancelled);
+    SL_EQ(again.complete, cr.complete);
+}
+
+SL_TEST(scanner_chunk_finish_is_idempotent) {
+    Pattern pat = parse_pattern("AA BB").pattern;
+    const std::vector<uint8_t> buf = {0xAA, 0xBB, 0x00, 0xAA, 0xBB};
+    ChunkScanner scanner(pat);
+    scanner.feed(0x2000, buf.data(), buf.size());
+    ScanResult first = scanner.finish();
+    ScanResult second = scanner.finish();
+    SL_EQ(first.total_matches, uint64_t{2});
+    SL_EQ(first.matches.size(), size_t{2});
+    SL_EQ(second.total_matches, first.total_matches);
+    SL_EQ(second.matches.size(), first.matches.size());
+    SL_EQ(second.bytes_scanned, first.bytes_scanned);
+    SL_TRUE(second.complete);
+    SL_FALSE(second.unique);
 }
 
 SL_TEST(scanner_file_offsets_and_chunk_boundaries) {

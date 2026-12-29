@@ -285,13 +285,22 @@ bool query_regions(HANDLE process, std::vector<RegionInfo>& out, std::string& er
                                           &mbi, sizeof(mbi));
         if (got == 0) {
             const DWORD err = GetLastError();
-            if (out.empty() && address == 0) {
+            if (address == 0) {
                 error = "VirtualQueryEx failed: " + format_win32_error(err);
                 return false;
             }
-            break;
+            // Walking off the end of the user address space is reported as
+            // ERROR_INVALID_PARAMETER; any other error is a real failure and
+            // must not silently truncate the region list.
+            if (err == ERROR_INVALID_PARAMETER) break;
+            error = "VirtualQueryEx failed at " + format_hex(address) + ": " +
+                    format_win32_error(err);
+            return false;
         }
-        if (mbi.RegionSize == 0) break;
+        if (mbi.RegionSize == 0) {
+            error = "VirtualQueryEx returned a zero-sized region at " + format_hex(address);
+            return false;
+        }
         RegionInfo info;
         info.base = reinterpret_cast<uint64_t>(mbi.BaseAddress);
         info.size = static_cast<uint64_t>(mbi.RegionSize);
@@ -301,9 +310,15 @@ bool query_regions(HANDLE process, std::vector<RegionInfo>& out, std::string& er
         info.readable = is_protection_readable(info.state, info.protect);
         out.push_back(info);
         const uint64_t next = saturating_add(info.base, info.size);
-        if (next <= address) break;
+        if (next <= address) {
+            error = "VirtualQueryEx region walk did not advance at " + format_hex(address);
+            return false;
+        }
         address = next;
-        if (out.size() > 2000000) break; // defensive bound
+        if (out.size() > 2000000) {
+            error = "process has more than 2000000 memory regions; refusing to continue";
+            return false;
+        }
     }
     return true;
 }
@@ -355,18 +370,22 @@ bool find_module_by_name(const std::vector<ModuleInfo>& modules, const std::wstr
         return false;
     }
     // 1) Exact case-insensitive base name or full path.
+    auto wide_iequals = [](std::wstring_view a, std::wstring_view b) {
+        return CompareStringOrdinal(a.data(), static_cast<int>(a.size()), b.data(),
+                                    static_cast<int>(b.size()), TRUE) == CSTR_EQUAL;
+    };
     for (const auto& m : modules) {
-        if (ascii_iequals(m.name, name) || ascii_iequals(m.path, name)) {
+        if (wide_iequals(m.name, name) || wide_iequals(m.path, name)) {
             out = &m;
             return true;
         }
     }
     // 2) Unique case-insensitive substring match.
-    const std::wstring needle = ascii_lower(name);
+    const std::wstring needle = lower_wide(name);
     std::vector<const ModuleInfo*> hits;
     for (const auto& m : modules) {
-        const std::wstring lname = ascii_lower(m.name);
-        const std::wstring lpath = ascii_lower(m.path);
+        const std::wstring lname = lower_wide(m.name);
+        const std::wstring lpath = lower_wide(m.path);
         if (lname.find(needle) != std::wstring::npos || lpath.find(needle) != std::wstring::npos) {
             hits.push_back(&m);
         }

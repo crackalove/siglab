@@ -11,6 +11,7 @@
 #include <iostream>
 #include <limits>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -25,6 +26,10 @@ namespace {
 
 void out_line(const std::string& text = std::string()) {
     std::cout << text << '\n';
+}
+
+void err_line(const std::string& text) {
+    std::cerr << text << '\n';
 }
 
 int fail(const std::string& message, bool hint = false) {
@@ -120,8 +125,53 @@ bool take_value(const std::vector<std::wstring>& args, size_t& i, const std::str
         error = "option " + option + " requires a value";
         return false;
     }
-    value = args[++i];
+    const std::wstring& candidate = args[i + 1];
+    if (candidate.size() >= 2 && candidate[0] == L'-' && candidate[1] == L'-') {
+        error = "option " + option + " requires a value (got option '" +
+                wide_to_utf8(candidate) + "')";
+        return false;
+    }
+    value = candidate;
+    ++i;
     return true;
+}
+
+bool take_path_value(const std::vector<std::wstring>& args, size_t& i, const std::string& option,
+                     std::wstring& value, std::string& error) {
+    if (!take_value(args, i, option, value, error)) return false;
+    if (value.empty()) {
+        error = "option " + option + " requires a non-empty path";
+        return false;
+    }
+    return true;
+}
+
+struct OptionGuard {
+    std::set<std::wstring> seen;
+    bool once(const wchar_t* name, std::string& error) {
+        if (!seen.insert(name).second) {
+            error = "option " + wide_to_utf8(name) + " specified more than once";
+            return false;
+        }
+        return true;
+    }
+};
+
+std::wstring full_path(const std::wstring& path) {
+    const DWORD needed = GetFullPathNameW(path.c_str(), 0, nullptr, nullptr);
+    if (needed == 0) return path;
+    std::wstring out(static_cast<size_t>(needed), L'\0');
+    const DWORD n = GetFullPathNameW(path.c_str(), needed, out.data(), nullptr);
+    if (n == 0 || n >= needed) return path;
+    out.resize(n);
+    return out;
+}
+
+bool same_path(const std::wstring& a, const std::wstring& b) {
+    const std::wstring fa = full_path(a);
+    const std::wstring fb = full_path(b);
+    return CompareStringOrdinal(fa.c_str(), static_cast<int>(fa.size()), fb.c_str(),
+                                static_cast<int>(fb.size()), TRUE) == CSTR_EQUAL;
 }
 
 struct PatternSource {
@@ -199,8 +249,9 @@ void print_warnings(const std::vector<std::string>& warnings) {
 }
 
 void print_help() {
-    out_line(R"(SigLab 1.0.0 - AOB pattern scanner and x64 signature generator (read-only)
-
+    out_line(std::string(kSigLabName) + " " + kSigLabVersion +
+             " - AOB pattern scanner and x64 signature generator (read-only)");
+    out_line(R"(
 Usage:
   siglab <command> [options]
   siglab --help | --version
@@ -383,12 +434,15 @@ int cmd_procs(const std::vector<std::wstring>& args) {
     std::wstring filter_wide;
     std::wstring json_path;
     std::string error;
+    OptionGuard once;
     for (size_t i = 1; i < args.size(); ++i) {
         const std::wstring& a = args[i];
         if (a == L"--filter") {
+            if (!once.once(L"--filter", error)) return fail(error, true);
             if (!take_value(args, i, "--filter", filter_wide, error)) return fail(error, true);
         } else if (a == L"--json") {
-            if (!take_value(args, i, "--json", json_path, error)) return fail(error, true);
+            if (!once.once(L"--json", error)) return fail(error, true);
+            if (!take_path_value(args, i, "--json", json_path, error)) return fail(error, true);
         } else {
             return fail("unknown option or argument '" + wide_to_utf8(a) + "' for procs", true);
         }
@@ -397,13 +451,13 @@ int cmd_procs(const std::vector<std::wstring>& args) {
     std::vector<ProcessInfo> processes;
     if (!list_processes(processes, error)) return fail(error);
 
-    const std::string filter = ascii_lower(wide_to_utf8(filter_wide));
+    const std::wstring filter = lower_wide(trim_wide(filter_wide));
     std::vector<const ProcessInfo*> shown;
     for (const auto& p : processes) {
         if (!filter.empty()) {
-            const std::string hay = ascii_lower(std::to_string(p.pid) + " " + wide_to_utf8(p.name) +
-                                                " " + wide_to_utf8(p.path));
-            if (hay.find(filter) == std::string::npos) continue;
+            const std::wstring hay =
+                lower_wide(std::to_wstring(p.pid) + L" " + p.name + L" " + p.path);
+            if (hay.find(filter) == std::wstring::npos) continue;
         }
         shown.push_back(&p);
     }
@@ -445,15 +499,18 @@ int cmd_modules(const std::vector<std::wstring>& args) {
     bool have_pid = false;
     std::wstring json_path;
     std::string error;
+    OptionGuard once;
     for (size_t i = 1; i < args.size(); ++i) {
         const std::wstring& a = args[i];
         if (a == L"--pid") {
+            if (!once.once(L"--pid", error)) return fail(error, true);
             std::wstring value;
             if (!take_value(args, i, "--pid", value, error)) return fail(error, true);
             if (!parse_pid_arg(value, pid, error)) return fail(error, true);
             have_pid = true;
         } else if (a == L"--json") {
-            if (!take_value(args, i, "--json", json_path, error)) return fail(error, true);
+            if (!once.once(L"--json", error)) return fail(error, true);
+            if (!take_path_value(args, i, "--json", json_path, error)) return fail(error, true);
         } else {
             return fail("unknown option or argument '" + wide_to_utf8(a) + "' for modules", true);
         }
@@ -503,9 +560,11 @@ int cmd_regions(const std::vector<std::wstring>& args) {
     bool readable_only = false;
     std::wstring json_path;
     std::string error;
+    OptionGuard once;
     for (size_t i = 1; i < args.size(); ++i) {
         const std::wstring& a = args[i];
         if (a == L"--pid") {
+            if (!once.once(L"--pid", error)) return fail(error, true);
             std::wstring value;
             if (!take_value(args, i, "--pid", value, error)) return fail(error, true);
             if (!parse_pid_arg(value, pid, error)) return fail(error, true);
@@ -513,7 +572,8 @@ int cmd_regions(const std::vector<std::wstring>& args) {
         } else if (a == L"--readable-only") {
             readable_only = true;
         } else if (a == L"--json") {
-            if (!take_value(args, i, "--json", json_path, error)) return fail(error, true);
+            if (!once.once(L"--json", error)) return fail(error, true);
+            if (!take_path_value(args, i, "--json", json_path, error)) return fail(error, true);
         } else {
             return fail("unknown option or argument '" + wide_to_utf8(a) + "' for regions", true);
         }
@@ -594,15 +654,18 @@ int cmd_scan(const std::vector<std::wstring>& args) {
     std::wstring json_path;
     size_t max_results = kDefaultMaxResults;
     std::string error;
+    OptionGuard once;
 
     for (size_t i = 1; i < args.size(); ++i) {
         const std::wstring& a = args[i];
         if (a == L"--pid") {
+            if (!once.once(L"--pid", error)) return fail(error, true);
             std::wstring value;
             if (!take_value(args, i, "--pid", value, error)) return fail(error, true);
             if (!parse_pid_arg(value, pid, error)) return fail(error, true);
             have_pid = true;
         } else if (a == L"--module") {
+            if (!once.once(L"--module", error)) return fail(error, true);
             if (!take_value(args, i, "--module", module_name, error)) return fail(error, true);
             have_module = true;
         } else if (a == L"--all-modules") {
@@ -610,16 +673,23 @@ int cmd_scan(const std::vector<std::wstring>& args) {
         } else if (a == L"--all-regions") {
             all_regions = true;
         } else if (a == L"--file") {
-            if (!take_value(args, i, "--file", file_path, error)) return fail(error, true);
+            if (!once.once(L"--file", error)) return fail(error, true);
+            if (!take_path_value(args, i, "--file", file_path, error)) return fail(error, true);
         } else if (a == L"--pattern") {
+            if (!once.once(L"--pattern", error)) return fail(error, true);
             if (!take_value(args, i, "--pattern", pattern_text, error)) return fail(error, true);
             have_pattern_text = true;
         } else if (a == L"--pattern-file") {
-            if (!take_value(args, i, "--pattern-file", pattern_file, error)) return fail(error, true);
+            if (!once.once(L"--pattern-file", error)) return fail(error, true);
+            if (!take_path_value(args, i, "--pattern-file", pattern_file, error)) {
+                return fail(error, true);
+            }
             have_pattern_file = true;
         } else if (a == L"--json") {
-            if (!take_value(args, i, "--json", json_path, error)) return fail(error, true);
+            if (!once.once(L"--json", error)) return fail(error, true);
+            if (!take_path_value(args, i, "--json", json_path, error)) return fail(error, true);
         } else if (a == L"--max-results") {
+            if (!once.once(L"--max-results", error)) return fail(error, true);
             std::wstring value;
             if (!take_value(args, i, "--max-results", value, error)) return fail(error, true);
             if (!parse_size_arg(value, "--max-results", 1, 1000000, max_results, error)) {
@@ -636,6 +706,14 @@ int cmd_scan(const std::vector<std::wstring>& args) {
     }
     if (!have_pattern_text && !have_pattern_file) {
         return fail("scan requires --pattern TEXT or --pattern-file PATH", true);
+    }
+    if (!json_path.empty()) {
+        if (scan_file_mode && same_path(json_path, file_path)) {
+            return fail("--json must not overwrite the scanned --file");
+        }
+        if (have_pattern_file && same_path(json_path, pattern_file)) {
+            return fail("--json must not overwrite the --pattern-file");
+        }
     }
     PatternSource source;
     if (have_pattern_text) {
@@ -664,6 +742,7 @@ int cmd_scan(const std::vector<std::wstring>& args) {
         report.pattern = source.canonical;
         report.unique = result.unique;
         report.total_matches = result.total_matches;
+        report.truncated = result.truncated;
         report.complete = result.complete;
         report.matches = result.matches;
         report.warnings = result.warnings;
@@ -794,6 +873,7 @@ int cmd_scan(const std::vector<std::wstring>& args) {
 
     report.unique = result.unique;
     report.total_matches = result.total_matches;
+    report.truncated = result.truncated;
     report.complete = result.complete;
     report.matches = result.matches;
     report.warnings = result.warnings;
@@ -850,36 +930,44 @@ int cmd_gen(const std::vector<std::wstring>& args) {
     size_t context_bytes = 0;
     size_t max_results = kDefaultMaxResults;
     std::string error;
+    OptionGuard once;
 
     for (size_t i = 1; i < args.size(); ++i) {
         const std::wstring& a = args[i];
         std::wstring value;
         if (a == L"--pid") {
+            if (!once.once(L"--pid", error)) return fail(error, true);
             if (!take_value(args, i, "--pid", value, error)) return fail(error, true);
             if (!parse_pid_arg(value, pid, error)) return fail(error, true);
             have_pid = true;
         } else if (a == L"--address") {
+            if (!once.once(L"--address", error)) return fail(error, true);
             if (!take_value(args, i, "--address", address_text, error)) return fail(error, true);
             have_address = true;
         } else if (a == L"--module") {
+            if (!once.once(L"--module", error)) return fail(error, true);
             if (!take_value(args, i, "--module", module_name, error)) return fail(error, true);
             have_module = true;
         } else if (a == L"--rva") {
+            if (!once.once(L"--rva", error)) return fail(error, true);
             if (!take_value(args, i, "--rva", rva_text, error)) return fail(error, true);
             have_rva = true;
         } else if (a == L"--all-regions") {
             all_regions_scope = true;
         } else if (a == L"--instructions") {
+            if (!once.once(L"--instructions", error)) return fail(error, true);
             if (!take_value(args, i, "--instructions", value, error)) return fail(error, true);
             if (!parse_size_arg(value, "--instructions", 1, 512, instructions, error)) {
                 return fail(error, true);
             }
         } else if (a == L"--max-bytes") {
+            if (!once.once(L"--max-bytes", error)) return fail(error, true);
             if (!take_value(args, i, "--max-bytes", value, error)) return fail(error, true);
             if (!parse_size_arg(value, "--max-bytes", 1, 128, max_bytes, error)) {
                 return fail(error, true);
             }
         } else if (a == L"--context") {
+            if (!once.once(L"--context", error)) return fail(error, true);
             if (!take_value(args, i, "--context", value, error)) return fail(error, true);
             if (!parse_size_arg(value, "--context", 0, 127, context_bytes, error)) {
                 return fail(error, true);
@@ -892,14 +980,19 @@ int cmd_gen(const std::vector<std::wstring>& args) {
         } else if (a == L"--verify") {
             verify_flag = true;
         } else if (a == L"--name") {
+            if (!once.once(L"--name", error)) return fail(error, true);
             if (!take_value(args, i, "--name", name_text, error)) return fail(error, true);
         } else if (a == L"--comment") {
+            if (!once.once(L"--comment", error)) return fail(error, true);
             if (!take_value(args, i, "--comment", comment_text, error)) return fail(error, true);
         } else if (a == L"--json") {
-            if (!take_value(args, i, "--json", json_path, error)) return fail(error, true);
+            if (!once.once(L"--json", error)) return fail(error, true);
+            if (!take_path_value(args, i, "--json", json_path, error)) return fail(error, true);
         } else if (a == L"--sig") {
-            if (!take_value(args, i, "--sig", sig_path, error)) return fail(error, true);
+            if (!once.once(L"--sig", error)) return fail(error, true);
+            if (!take_path_value(args, i, "--sig", sig_path, error)) return fail(error, true);
         } else if (a == L"--max-results") {
+            if (!once.once(L"--max-results", error)) return fail(error, true);
             if (!take_value(args, i, "--max-results", value, error)) return fail(error, true);
             if (!parse_size_arg(value, "--max-results", 1, 1000000, max_results, error)) {
                 return fail(error, true);
@@ -919,12 +1012,16 @@ int cmd_gen(const std::vector<std::wstring>& args) {
     if (context_bytes >= max_bytes) {
         return fail("--context must be smaller than --max-bytes", true);
     }
+    if (!json_path.empty() && !sig_path.empty() && same_path(json_path, sig_path)) {
+        return fail("--json and --sig must not point to the same file");
+    }
 
     SignatureOptions sig_options;
     sig_options.instructions = instructions;
     sig_options.max_bytes = max_bytes;
     sig_options.context_bytes = context_bytes;
     sig_options.wildcard_abs = wildcard_abs;
+    sig_options.all_regions = all_regions_scope;
     sig_options.scan.max_results = max_results;
     sig_options.name = wide_to_utf8(name_text);
     sig_options.comment = wide_to_utf8(comment_text);
@@ -988,13 +1085,15 @@ int cmd_gen(const std::vector<std::wstring>& args) {
     sig_file.comment = signature.comment;
 
     JsonReport report;
-    report.target_type = signature.has_module ? "module" : "process";
-    report.target_description = "PID " + std::to_string(pid) +
-                                (signature.has_module
-                                     ? " module " + signature.module + " pattern_start=" +
-                                           format_hex(signature.address)
-                                     : " all readable regions, pattern_start=" +
-                                           format_hex(signature.address));
+    report.target_type = (signature.has_module && !all_regions_scope) ? "module" : "process";
+    report.target_description =
+        "PID " + std::to_string(pid) +
+        (all_regions_scope
+             ? " all readable regions, pattern_start=" + format_hex(signature.address)
+             : (signature.has_module
+                    ? " module " + signature.module + " pattern_start=" +
+                          format_hex(signature.address)
+                    : " all readable regions, pattern_start=" + format_hex(signature.address)));
     report.has_pid = true;
     report.pid = pid;
     report.has_module = signature.has_module;
@@ -1005,6 +1104,7 @@ int cmd_gen(const std::vector<std::wstring>& args) {
     report.pattern = signature.pattern;
     report.unique = signature.unique;
     report.total_matches = signature.match_count;
+    report.truncated = signature.match_count > signature.matches.size();
     report.complete = signature.complete;
     report.matches = signature.matches;
     report.warnings = signature.warnings;
@@ -1083,12 +1183,13 @@ int cmd_verify(const std::vector<std::wstring>& args) {
     std::wstring json_path;
     size_t max_results = kDefaultMaxResults;
     std::string error;
+    OptionGuard once;
 
     for (size_t i = 1; i < args.size(); ++i) {
         const std::wstring& a = args[i];
         std::wstring value;
         if (a == L"--file") {
-            if (!take_value(args, i, "--file", value, error)) return fail(error, true);
+            if (!take_path_value(args, i, "--file", value, error)) return fail(error, true);
             files.push_back(value);
         } else if (a == L"--pid") {
             if (!take_value(args, i, "--pid", value, error)) return fail(error, true);
@@ -1096,17 +1197,24 @@ int cmd_verify(const std::vector<std::wstring>& args) {
             if (!parse_pid_arg(value, pid, error)) return fail(error, true);
             pids.push_back(pid);
         } else if (a == L"--module") {
+            if (!once.once(L"--module", error)) return fail(error, true);
             if (!take_value(args, i, "--module", module_name, error)) return fail(error, true);
             have_module = true;
         } else if (a == L"--pattern") {
+            if (!once.once(L"--pattern", error)) return fail(error, true);
             if (!take_value(args, i, "--pattern", pattern_text, error)) return fail(error, true);
             have_pattern_text = true;
         } else if (a == L"--pattern-file") {
-            if (!take_value(args, i, "--pattern-file", pattern_file, error)) return fail(error, true);
+            if (!once.once(L"--pattern-file", error)) return fail(error, true);
+            if (!take_path_value(args, i, "--pattern-file", pattern_file, error)) {
+                return fail(error, true);
+            }
             have_pattern_file = true;
         } else if (a == L"--json") {
-            if (!take_value(args, i, "--json", json_path, error)) return fail(error, true);
+            if (!once.once(L"--json", error)) return fail(error, true);
+            if (!take_path_value(args, i, "--json", json_path, error)) return fail(error, true);
         } else if (a == L"--max-results") {
+            if (!once.once(L"--max-results", error)) return fail(error, true);
             if (!take_value(args, i, "--max-results", value, error)) return fail(error, true);
             if (!parse_size_arg(value, "--max-results", 1, 1000000, max_results, error)) {
                 return fail(error, true);
@@ -1127,6 +1235,16 @@ int cmd_verify(const std::vector<std::wstring>& args) {
     }
     if (!have_pattern_text && !have_pattern_file) {
         return fail("verify requires --pattern TEXT or --pattern-file PATH", true);
+    }
+    if (!json_path.empty()) {
+        if (have_pattern_file && same_path(json_path, pattern_file)) {
+            return fail("--json must not overwrite the --pattern-file");
+        }
+        for (const auto& file : files) {
+            if (same_path(json_path, file)) {
+                return fail("--json must not overwrite a --file target");
+            }
+        }
     }
     PatternSource source;
     if (have_pattern_text) {
@@ -1218,6 +1336,15 @@ int cmd_verify(const std::vector<std::wstring>& args) {
         results.push_back(std::move(item));
     }
 
+    // A target with a fatal error was not scanned at all; make that explicit in
+    // the JSON representation as well.
+    for (auto& item : results) {
+        if (!item.ok) {
+            item.scan.complete = false;
+            item.scan.unique = false;
+        }
+    }
+
     size_t ok_unique = 0;
     size_t broken = 0;
     size_t not_unique = 0;
@@ -1228,8 +1355,8 @@ int cmd_verify(const std::vector<std::wstring>& args) {
     for (const auto& item : results) {
         if (!item.ok) {
             ++errors;
-            out_line("[ERROR] " + item.description + ": " + item.error);
-            for (const auto& w : item.scan.warnings) out_line("  warning: " + w);
+            err_line("[ERROR] " + item.description + ": " + item.error);
+            for (const auto& w : item.scan.warnings) err_line("  warning: " + w);
             continue;
         }
         const ScanResult& scan = item.scan;
@@ -1284,6 +1411,7 @@ int cmd_verify(const std::vector<std::wstring>& args) {
             if (!item.ok) report.complete = false;
             if (item.ok) {
                 report.total_matches += item.scan.total_matches;
+                if (item.scan.truncated) report.truncated = true;
                 if (!item.scan.complete) report.complete = false;
                 for (ScanMatch m : item.scan.matches) {
                     m.source = item.description;
@@ -1291,6 +1419,7 @@ int cmd_verify(const std::vector<std::wstring>& args) {
                 }
             }
         }
+        if (report.total_matches > report.matches.size()) report.truncated = true;
         if (!write_json_report(json_path, report, error)) return fail(error);
     }
     return all_ok ? 0 : 2;

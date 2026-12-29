@@ -60,7 +60,7 @@ Try it in 30 seconds:
 ```
 
 > The test suite is included in the archive as well: `.\siglab_tests.exe`
-> should print `49 test(s): 49 passed, 0 failed, 0 check failure(s)`.
+> should print `53 test(s): 53 passed, 0 failed, 0 check failure(s)`.
 
 ---
 
@@ -130,7 +130,7 @@ ctest --test-dir build -C Release --output-on-failure
 ```
 
 Exit code `0` means every test passed. The runner prints a summary line such as
-`49 test(s): 49 passed, 0 failed, 0 check failure(s)`.
+`53 test(s): 53 passed, 0 failed, 0 check failure(s)`.
 
 If your shell does not pick up `cmake` or `msbuild`, run the commands above from
 a "Developer PowerShell for VS 2022" prompt.
@@ -242,10 +242,12 @@ IDA-style, whitespace-separated or compact, case-insensitive:
 - Nibble tokens such as `4?` / `?F` are matched per nibble.
 - Garbage is rejected with the 0-based character position (and token number) of
   the offending character.
-- A pattern may contain at most 4096 bytes.
+- A pattern may contain at most 4096 bytes (the limit applies to `?` wildcard
+  tokens as well as to hex/nibble tokens).
 - `--pattern-file` accepts a plain text pattern file or a `SigLabSig v1` `.sig`
   file (detected by the `SigLabSig` header). Files are read as UTF-8; UTF-16LE
-  with BOM is accepted.
+  with BOM is accepted. Input must be valid UTF-8 (or valid UTF-16LE with even
+  length and valid surrogate pairs); invalid text is rejected with an error.
 
 ---
 
@@ -318,7 +320,7 @@ Options:
 | `--instructions N` | Initial instruction count (default 8). |
 | `--max-bytes N` | Signature size cap, 1..128 (default 64). |
 | `--context N` | Fixed raw bytes captured before the target address (counted inside `--max-bytes`, default 0). |
-| `--wildcard-abs` | Also wildcard 4/8-byte immediate/`moffs` fields that look like absolute addresses. Off by default. |
+| `--wildcard-abs` | Also wildcard 4/8-byte immediate/`moffs` fields whose value looks like an absolute address (`moffs` always; immediates only when the value is pointer-like). Off by default. |
 | `--mask "OFFSET:BYTES"` | Manual mask overlay, repeatable, e.g. `"8:?? ???? ??"`. `OFFSET` is a decimal or `0x`-prefixed byte offset of the first pattern byte inside the finished signature; fixed mask bytes must agree with the real target bytes. |
 | `--all-regions` | Force the uniqueness scope to all readable regions (not allowed with `--module`). |
 | `--verify` | Run an explicit final verification scan after the signature is built. |
@@ -327,12 +329,15 @@ Options:
 | `--json PATH` | Write JSON report. |
 | `--sig PATH` | Write a `SigLabSig v1` `.sig` file. |
 
-Without `--module`, uniqueness is checked in the module that contains the
-address; if the address is not inside any module, all readable regions are
-scanned. Expansion continues instruction by instruction (and raw bytes once the
-instruction budget can no longer help) until the pattern is unique or
-`--max-bytes` is reached. If uniqueness is not reached the tool says so honestly
-(`unique=false`, list of matches, recommendation to expand the signature).
+Without `--module` (and without `--all-regions`), uniqueness is checked in the
+module that contains the address; if the address is not inside any module, all
+readable regions are scanned. `--all-regions` forces all readable regions even
+when the address is inside a module. Expansion continues decoding further
+instructions beyond the initial `--instructions` count until the pattern is
+unique or `--max-bytes` is reached; if the next instruction cannot be decoded,
+expansion stops and reports a warning. There is no raw-byte fallback. If
+uniqueness is not reached the tool says so honestly (`unique=false`, list of
+matches, recommendation to expand the signature).
 
 Exit code is `0` when a signature was produced (inspect `unique`), `2` on errors.
 
@@ -343,10 +348,12 @@ Exit code is `0` when a signature was produced (inspect `unique`), `2` on errors
   wildcarded (`??`).
 - Relative branches/calls `E8`, `E9`, `EB`, `70-7F`, `0F 8x` have their
   `rel32`/`rel8` bytes wildcarded.
-- With `--wildcard-abs`, 4/8-byte immediate or `moffs` fields whose value looks
-  like an absolute pointer are wildcarded too (off by default).
-- Unknown or invalid opcodes fail with an explicit `cannot decode at address`
-  error instead of emitting garbage.
+- With `--wildcard-abs`, `moffs` fields are always wildcarded; 4/8-byte
+  immediates are wildcarded only when their value looks like an absolute
+  pointer (32-bit: `0x10000..0x7FFFFFFF`; 64-bit: canonical address at least
+  `0x10000`), so small constants stay fixed.
+- Unknown, reserved or unsupported opcodes fail with an explicit
+  `cannot decode at address` error instead of emitting garbage.
 
 #### Quality score
 
@@ -383,7 +390,8 @@ count, status and addresses for each target:
 - `[CANCELLED]` — scan was cancelled.
 - `[ERROR]` — target could not be opened/scanned.
 
-Exit code `0` only when every target is `[OK]`; otherwise `2`.
+Exit code `0` only when every target is `[OK]`; otherwise `2`. `[ERROR]` lines
+and their warnings are written to stderr.
 
 ---
 
@@ -396,11 +404,12 @@ Exit code `0` only when every target is `[OK]`; otherwise `2`.
   "tool": "SigLab",
   "version": "1.0.0",
   "target": { "type": "module", "description": "...", "pid": 1234,
-              "module": "game.exe", "module_base": "0x7FF7AEB90000",
+              "module": "pwsh.EXE", "module_base": "0x7FF7AEB90000",
               "module_size": 311296 },
   "pattern": "48 83 EC 28 E8 ?? ?? ?? ?? 48 83 C4 28 E9 ?? ?? ?? ??",
   "unique": true,
   "total_matches": 1,
+  "truncated": false,
   "complete": true,
   "matches": [
     { "address": "0x7FF7AEBA3BA0", "module": "pwsh.EXE", "rva": "0x13BA0",
@@ -424,8 +433,16 @@ Exit code `0` only when every target is `[OK]`; otherwise `2`.
 
 Depending on the command, reports also carry `results` (verify), `modules`,
 `regions` or `processes`. Addresses/RVAs are uppercase `0x` strings, counts are
-numbers. For `gen`, `--verify` adds a final verification scan and sets
-`signature.verified` accordingly.
+numbers. Top-level and per-target `truncated` are true when not all matches are
+stored (`--max-results`). For `verify`, each `results` entry contains `ok`,
+`status` (`ok`, `broken`, `not_unique`, `incomplete`, `broken_incomplete`,
+`cancelled`, `error`), `unique`, `complete`, `truncated`, `error`, `matches`
+and `warnings`. `ok` is true only when `status` is `ok` (the same condition as
+console `[OK]`: exactly one match in a fully scanned target), and a target that
+failed with an error has `ok=false` and `complete=false`. For `gen`, `--verify`
+adds a final verification scan and sets `signature.verified` accordingly.
+Strings are emitted as valid UTF-8; stray invalid bytes are replaced with
+`\ufffd`.
 
 ---
 
@@ -443,15 +460,18 @@ pattern=48 83 EC 28 E8 ?? ?? ?? ?? 48 83 C4 28 E9 ?? ?? ?? ??
 comment=
 ```
 
-- First non-empty line must be exactly `SigLabSig v1`; empty lines are ignored.
+- First non-empty line must be exactly `SigLabSig v1` (no surrounding
+  whitespace); empty lines are ignored.
 - Following lines are `key=value` with keys `name`, `module`, `rva`, `pattern`,
-  `comment`. Unknown keys or a missing `pattern` are errors.
+  `comment`. Unknown keys, duplicate keys or a missing `pattern` are errors.
 - `pattern` is required, validated by the AOB parser (wildcards and nibble masks
-  are kept) and stored in canonical space-separated form.
+  are kept) and stored in canonical space-separated form. A bad pattern error
+  reports the line number.
 - `rva` accepts decimal or `0x`-prefixed hex.
 - A line starting with `#` is a free-form comment.
 - Values support `\\`, `\n`, `\r` escapes; surrounding whitespace is trimmed.
-- A UTF-8 BOM is tolerated.
+- A UTF-8 BOM is tolerated. Files must be valid UTF-8 or valid UTF-16LE with
+  BOM (even byte length, valid surrogate pairs); invalid text is rejected.
 - `module`/`rva` are empty/`0` for signatures that do not belong to a module.
 
 Load a `.sig` in `scan` or `verify` with `--pattern-file out.sig`; when `scan`
@@ -494,10 +514,12 @@ Layout:
   a job runs.
 
 Long operations (scan, generate, verify) run on a worker thread. Progress is
-posted to the UI thread via `WM_APP_PROGRESS`; completion via `WM_APP_JOB_DONE`.
-Action buttons are disabled while a job runs and **Cancel** sets the job's
-cooperative cancel flag. Closing the window cancels the job and joins the worker
-before destroying the window.
+posted to the UI thread via `WM_APP_PROGRESS`; completion via `WM_APP_JOB_DONE`
+(with a timer polling the job's done flag as a fallback). Action buttons are
+disabled while a job runs and **Cancel** sets the job's cooperative cancel flag.
+Closing the window requests cancellation and closes as soon as the worker stops,
+without blocking the UI message loop. Tab/Shift+Tab move focus between controls,
+and the process filter matches PID, name or path (Unicode case-insensitive).
 
 Scan/generate limits in the GUI are fixed for safety: `max_results = 200`,
 `max_bytes = 64`, `instructions` 1..512, `context = 0`. The GUI never writes to
@@ -511,16 +533,19 @@ the target process.
 It handles:
 
 - Legacy prefixes (`LOCK`, `REP`/`REPNE`, segment overrides, `66`, `67`), REX
-  `40-4F`, and VEX/EVEX prefixes are treated as unknown rather than guessed.
-- Opcode maps: one-byte, `0F`, `0F 38`, `0F 3A`.
+  `40-4F`. VEX/EVEX prefixes are rejected as unsupported rather than guessed.
+- Opcode maps: one-byte, `0F`, and `0F 38` / `0F 3A` restricted to a table of
+  known legacy opcodes (SSSE3/SSE4/AES/SHA/MOVBE/CRC32/ADCX/ADOX/INVEPT/
+  INVVPID/INVPCID/ENQCMD*/MOVDIR*); reserved or unknown entries are rejected.
 - ModRM / SIB / displacement / immediate lengths using opcode tables and
   group opcodes.
 - RIP-relative and relative-branch classification feeding the wildcard logic.
 
-It deliberately fails with `cannot decode at address` for unknown or invalid
-encodings. It does not decode operands semantically, does not validate
-privileged instructions, and may reject rare/obscure encodings. That is the
-intended trade-off: never emit a signature from bytes it cannot account for.
+It deliberately fails with `cannot decode at address` for unknown, reserved or
+unsupported encodings. It does not decode operands semantically, does not
+validate privileged instructions, and may reject rare/obscure encodings (for
+example newer legacy-map additions not in the table). That is the intended
+trade-off: never emit a signature from bytes it cannot account for.
 
 ---
 

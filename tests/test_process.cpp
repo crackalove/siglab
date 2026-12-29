@@ -517,6 +517,14 @@ SL_TEST(process_generate_signature_high_level_and_errors) {
                                         error, false));
     SL_CHECK(error.find("starts before module") != std::string::npos);
 
+    // --all-regions cannot be combined with an explicit module scope.
+    error.clear();
+    SignatureOptions bad_scope = opts;
+    bad_scope.all_regions = true;
+    SL_FALSE(generate_process_signature(*proc, modules, target, L"testmod.exe", bad_scope, bad,
+                                        error, false));
+    SL_CHECK(error.find("all-regions") != std::string::npos);
+
     // A pre-cancelled scan aborts with a cancellation error.
     error.clear();
     std::atomic_bool cancel{true};

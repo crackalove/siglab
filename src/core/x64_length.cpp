@@ -226,6 +226,59 @@ bool is_legacy_prefix(uint8_t b) {
     }
 }
 
+bool is_known_0f38_opcode(uint8_t op) {
+    switch (op) {
+    case 0x00: case 0x01: case 0x02: case 0x03: case 0x04: case 0x05:
+    case 0x06: case 0x07: case 0x08: case 0x09: case 0x0A: case 0x0B: // SSSE3
+    case 0x10: case 0x14: case 0x15: case 0x17:                     // pblendvb/blendv*/ptest
+    case 0x1C: case 0x1D: case 0x1E:                               // pabs*
+    case 0x20: case 0x21: case 0x22: case 0x23: case 0x24: case 0x25: // pmovsx*
+    case 0x28: case 0x29: case 0x2A: case 0x2B:
+    case 0x30: case 0x31: case 0x32: case 0x33: case 0x34: case 0x35: // pmovzx*
+    case 0x37: case 0x38: case 0x39: case 0x3A: case 0x3B:
+    case 0x3C: case 0x3D: case 0x3E: case 0x3F: case 0x40: case 0x41:
+    case 0x80: case 0x81: case 0x82:                               // invept/invvpid/invpcid
+    case 0xC8: case 0xC9: case 0xCA: case 0xCB: case 0xCC: case 0xCD: // SHA
+    case 0xDB: case 0xDC: case 0xDD: case 0xDE: case 0xDF:         // AES-NI
+    case 0xF0: case 0xF1:                                         // MOVBE / CRC32
+    case 0xF6:                                                    // ADCX / ADOX
+    case 0xF8: case 0xF9:                                         // ENQCMD*/MOVDIR*
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool is_known_0f3a_opcode(uint8_t op) {
+    switch (op) {
+    case 0x08: case 0x09: case 0x0A: case 0x0B: // roundps/pd/ss/sd
+    case 0x0C: case 0x0D: case 0x0E: case 0x0F: // blendps/pd, pblendw, palignr
+    case 0x14: case 0x15: case 0x16: case 0x17: // pextrb/w/d/q, extractps
+    case 0x20: case 0x21: case 0x22:            // pinsrb, insertps, pinsrd/q
+    case 0x40: case 0x41: case 0x42: case 0x44: // dpps, dppd, mpsadbw, pclmulqdq
+    case 0x60: case 0x61: case 0x62: case 0x63: // pcmpestr*/pcmpistr*
+    case 0xCC:                                  // sha1rnds4
+    case 0xDF:                                  // aeskeygenassist
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Heuristic for "looks like an absolute address", used only by --wildcard-abs.
+bool looks_like_absolute_address(uint64_t value, size_t size) {
+    if (size == 4) {
+        // Positive 32-bit user-space address range; excludes small constants
+        // and sign-extended negative immediates.
+        return value >= 0x10000ull && value <= 0x7FFFFFFFull;
+    }
+    if (size == 8) {
+        return (value >= 0x10000ull && value <= 0x00007FFFFFFFFFFFull) ||
+               (value >= 0xFFFF800000000000ull);
+    }
+    return false;
+}
+
 } // namespace
 
 const char* x64_decode_status_text(X64DecodeStatus status) {
@@ -354,7 +407,14 @@ X64Insn decode_x64(const uint8_t* data, size_t size) {
             out.map = second == 0x38 ? X64OpcodeMap::Map0F38 : X64OpcodeMap::Map0F3A;
             out.opcode = third;
             out.opcode_offset = static_cast<uint8_t>(pos - 1);
-            // Every legacy 0F 38 opcode takes a ModRM byte; 0F 3A adds imm8.
+            const bool known = second == 0x38 ? is_known_0f38_opcode(third)
+                                              : is_known_0f3a_opcode(third);
+            if (!known) {
+                return fail(std::move(out), X64DecodeStatus::Unsupported,
+                            std::string("unsupported ") +
+                                (second == 0x38 ? "0F 38" : "0F 3A") + " opcode " + hex8(third));
+            }
+            // Known legacy 0F 38 opcodes take a ModRM byte; 0F 3A adds imm8.
             attrs = A(true, second == 0x3A ? ImmKind::Imm8 : ImmKind::None);
         } else {
             out.map = X64OpcodeMap::Map0F;
@@ -501,9 +561,23 @@ X64Insn decode_x64(const uint8_t* data, size_t size) {
         if (!consume(imm_size, &out.imm_offset, out)) return out;
         out.imm_size = static_cast<uint8_t>(imm_size);
         if (imm_size == 4 || imm_size == 8) {
-            out.abs_imm_candidate = true;
-            out.abs_imm_offset = out.imm_offset;
-            out.abs_imm_size = static_cast<uint8_t>(imm_size);
+            // moffs is always an absolute address; immediates only count as
+            // candidates when their value looks like a pointer.
+            bool candidate = false;
+            if (imm_kind == ImmKind::Moffs) {
+                candidate = true;
+            } else {
+                uint64_t value = 0;
+                for (size_t k = 0; k < imm_size; ++k) {
+                    value |= static_cast<uint64_t>(data[out.imm_offset + k]) << (8 * k);
+                }
+                candidate = looks_like_absolute_address(value, imm_size);
+            }
+            if (candidate) {
+                out.abs_imm_candidate = true;
+                out.abs_imm_offset = out.imm_offset;
+                out.abs_imm_size = static_cast<uint8_t>(imm_size);
+            }
         }
     }
 
